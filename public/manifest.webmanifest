@@ -1,0 +1,12 @@
+{
+  "name": "Pi Remote",
+  "short_name": "Pi Remote",
+  "description": "Use your Pi sessions from a private browser. Updates only while the page is open.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#11151c",
+  "theme_color": "#11151c",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

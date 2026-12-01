@@ -1,0 +1,31 @@
+{
+  "name": "pi-remote-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Use your Pi coding sessions from a phone browser over a private network",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tboon0/pi-remote-web.git"
+  },
+  "keywords": ["pi-package", "pi", "remote", "mobile", "tailscale"],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "bin": {
+    "pi-remote-web": "bin/pi-remote-web.mjs"
+  },
+  "files": ["bin", "extension", "src", "public", "README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
+  "pi": {
+    "extensions": ["./extension/index.mjs"]
+  },
+  "scripts": {
+    "start": "node bin/pi-remote-web.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "dependencies": {
+    "ws": "8.22.1"
+  }
+}

@@ -1,0 +1,162 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { randomUUID } from 'node:crypto';
+import { createSessions } from '../src/sessions.mjs';
+
+// A fake Pi RPC process: answers every request, records what it was sent.
+function fixture(options = {}) {
+  const children = [], calls = [], records = [];
+  const spawn = (...args) => {
+    calls.push(args);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.emitRecord = record => child.stdout.write(`${JSON.stringify(record)}\n`);
+    child.stdin = new Writable({ write(chunk, _encoding, done) {
+      const record = JSON.parse(chunk);
+      records.push(record);
+      if (record.type !== 'extension_ui_response' && !options.noResponse?.(record)) {
+        queueMicrotask(() => child.emitRecord({ type: 'response', id: record.id, success: true,
+          data: record.type === 'get_state' ? { sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {} }));
+      }
+      done();
+    } });
+    if (!options.delayExit) child.stdin.on('finish', () => child.emit('exit', 0));
+    child.kill = () => child.emit('exit', 1);
+    children.push(child);
+    return child;
+  };
+  const { projects = [{ id: 'project', name: 'project', cwd: process.cwd() }], ...rest } = options;
+  const sessions = createSessions({ projects, cliPath: '/explicit/pi/dist/cli.js', listSessions: async () => [], spawn, ...rest });
+  const start = () => sessions.start({ generation: sessions.generation, projectId: 'project' });
+  return { sessions, children, calls, records, start };
+}
+
+test('started sessions keep the normal CLI, take commands and reject stale epochs', async () => {
+  const f = fixture();
+  try {
+    const target = await f.start();
+    assert.deepEqual(f.calls[0][1], ['/explicit/pi/dist/cli.js', '--mode', 'rpc']);
+    assert.equal(f.calls[0][2].cwd, process.cwd());
+    assert.equal(f.calls[0][2].env.PI_SESSION_ID, undefined);
+    const [snapshot] = f.sessions.snapshots();
+    assert.equal(snapshot.name, 'Saved name');
+    assert.equal(snapshot.kind, 'started');
+    assert.equal(f.sessions.has(target.sessionId), true);
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: 'hello', mode: 'followUp' });
+    assert.deepEqual(f.records.at(-1), { type: 'prompt', message: 'hello', streamingBehavior: 'followUp', id: f.records.at(-1).id });
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, epoch: randomUUID(), action: 'abort' }), /Stale/);
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'Renamed' });
+    assert.equal(f.sessions.snapshots()[0].name, 'Renamed');
+    assert.equal(f.records.at(-1).type, 'set_session_name');
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'abort' });
+    assert.deepEqual(f.records.slice(-2).map(r => r.type), ['clear_queue', 'abort']);
+  } finally { f.sessions.close(); }
+});
+
+test('generation, unknown projects and the process cap fail closed', async () => {
+  const f = fixture({ maxProcesses: 1 });
+  try {
+    await assert.rejects(f.sessions.start({ generation: randomUUID(), projectId: 'project' }), /restarted/);
+    await assert.rejects(f.sessions.start({ generation: f.sessions.generation, projectId: 'other' }), /unavailable/);
+    await f.start();
+    await assert.rejects(f.start(), /limit/);
+  } finally { f.sessions.close(); }
+  const refused = fixture({ check: () => { throw new Error('moved'); } });
+  await assert.rejects(refused.start(), /unavailable/);
+  assert.equal(refused.calls.length, 0);
+  refused.sessions.close();
+});
+
+test('dialogs check options, the first answer wins and custom UI is cancelled visibly', async () => {
+  const f = fixture();
+  try {
+    const target = await f.start(), child = f.children[0];
+    child.emitRecord({ type: 'extension_ui_request', id: 'question', method: 'select', title: 'Pick', options: ['yes', 'no'] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.sessions.snapshots()[0].waiting, true);
+    assert.equal(f.sessions.snapshots()[0].dialogs[0].title, 'Pick');
+    const answer = extra => f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'question', ...extra });
+    await assert.rejects(answer({ value: 'forged' }), /Invalid/);
+    await answer({ value: 'yes' });
+    assert.deepEqual(f.records.at(-1), { type: 'extension_ui_response', id: 'question', value: 'yes' });
+    await assert.rejects(answer({ value: 'no' }), /already answered/);
+    assert.equal(f.sessions.snapshots()[0].waiting, false);
+    child.emitRecord({ type: 'extension_ui_request', id: 'custom', method: 'custom' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.records.at(-1), { type: 'extension_ui_response', id: 'custom', cancelled: true });
+    assert.match(f.sessions.snapshots()[0].status, /blocked/);
+  } finally { f.sessions.close(); }
+});
+
+test('transcript keeps the last 100 messages and strips tool arguments', async () => {
+  const f = fixture();
+  try {
+    await f.start();
+    for (let i = 0; i < 105; i++) f.children[0].emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `m${i}` }, { type: 'toolCall', name: 'bash', arguments: { secret: 1 } }] } });
+    f.children[0].emitRecord({ type: 'message_end', message: { role: 'system', content: 'hidden' } });
+    await new Promise(resolve => setImmediate(resolve));
+    const { messages } = f.sessions.snapshots()[0];
+    assert.equal(messages.length, 100);
+    assert.equal(messages.at(-1).text, 'm104\n[Tool: bash]');
+  } finally { f.sessions.close(); }
+});
+
+test('a disconnect leaves the outcome unknown', async () => {
+  const f = fixture({ noResponse: r => r.type === 'prompt' });
+  const target = await f.start();
+  const pending = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: 'hello', mode: 'steer' });
+  await new Promise(resolve => setImmediate(resolve));
+  f.children[0].emit('exit', 1);
+  await assert.rejects(pending, error => error.unknown === true);
+  f.sessions.close();
+});
+
+const listSessions = async () => [{ id: 'pi-id', path: new URL('../package.json', import.meta.url).pathname,
+  cwd: process.cwd(), name: 'History', modified: new Date() }];
+
+test('archives are opaque; resume refuses browser paths and attached sessions', async () => {
+  const f = fixture({ listSessions });
+  try {
+    const [archive] = await f.sessions.listArchives('project');
+    assert.equal(archive.path, undefined);
+    assert.equal(archive.name, 'History');
+    await assert.rejects(f.sessions.start({ generation: f.sessions.generation, projectId: 'project', archiveId: randomUUID() }), /Unknown/);
+    await f.sessions.start({ generation: f.sessions.generation, projectId: 'project', archiveId: archive.archiveId });
+    assert.equal(f.calls[0][1].at(-2), '--session');
+  } finally { f.sessions.close(); }
+  const attached = fixture({ listSessions, isAttached: id => id === 'pi-id' });
+  const [archive] = await attached.sessions.listArchives('project');
+  await assert.rejects(attached.sessions.start({ generation: attached.sessions.generation, projectId: 'project', archiveId: archive.archiveId }), /already running/);
+  assert.equal(attached.calls.length, 0);
+  attached.sessions.close();
+});
+
+test('a stopping session keeps its archive until exit; a broken pipe stops the child', async () => {
+  const f = fixture({ listSessions, delayExit: true });
+  const [archive] = await f.sessions.listArchives('project');
+  const resume = () => f.sessions.start({ generation: f.sessions.generation, projectId: 'project', archiveId: archive.archiveId });
+  const target = await resume();
+  await f.sessions.command({ id: randomUUID(), ...target, action: 'stop' });
+  await assert.rejects(resume(), /already running/);
+  f.children[0].emit('exit', 0);
+  await resume();
+  f.children[1].stdin.emit('error', new Error('broken pipe'));
+  assert.equal(f.children[1].stdin.writableEnded, true);
+  assert.equal(f.sessions.snapshots().length, 0);
+  f.children[1].emit('exit', 0);
+  f.sessions.close();
+});
+
+test('malformed or oversized records stop the worker', async () => {
+  for (const write of ['x'.repeat(1001), '{bad json\n']) {
+    const f = fixture({ maxRecordBytes: 1000 });
+    await f.start();
+    f.children[0].stdout.write(write);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.sessions.snapshots().length, 0);
+    f.sessions.close();
+  }
+});
