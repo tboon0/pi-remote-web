@@ -19,7 +19,7 @@ function fixture(options = {}) {
       records.push(record);
       if (record.type !== 'extension_ui_response' && !options.noResponse?.(record)) {
         queueMicrotask(() => child.emitRecord({ type: 'response', id: record.id, success: true,
-          data: record.type === 'get_state' ? { sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {} }));
+          data: options.reply?.(record) ?? (record.type === 'get_state' ? { sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {}) }));
       }
       done();
     } });
@@ -46,7 +46,10 @@ test('started sessions keep the normal CLI, take commands and reject stale epoch
     assert.equal(snapshot.kind, 'started');
     assert.equal(f.sessions.has(target.sessionId), true);
     await f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: 'hello', mode: 'followUp' });
-    assert.deepEqual(f.records.at(-1), { type: 'prompt', message: 'hello', streamingBehavior: 'followUp', id: f.records.at(-1).id });
+    const prompt = f.records.find(r => r.type === 'prompt');
+    assert.deepEqual(prompt, { type: 'prompt', message: 'hello', streamingBehavior: 'followUp', id: prompt.id });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.records.at(-1).type, 'get_state', 'a prompt is followed by a session check');
     await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, epoch: randomUUID(), action: 'abort' }), /Stale/);
     await f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'Renamed' });
     assert.equal(f.sessions.snapshots()[0].name, 'Renamed');
@@ -70,7 +73,7 @@ test('generation, unknown projects and the process cap fail closed', async () =>
   refused.sessions.close();
 });
 
-test('dialogs check options, the first answer wins and custom UI is cancelled visibly', async () => {
+test('dialogs check options, the first answer wins and unknown UI requests are cancelled visibly', async () => {
   const f = fixture();
   try {
     const target = await f.start(), child = f.children[0];
@@ -150,13 +153,71 @@ test('a stopping session keeps its archive until exit; a broken pipe stops the c
   f.sessions.close();
 });
 
-test('malformed or oversized records stop the worker', async () => {
-  for (const write of ['x'.repeat(1001), '{bad json\n']) {
-    const f = fixture({ maxRecordBytes: 1000 });
+test('malformed records stop the worker; oversized records are dropped with a note', async () => {
+  const bad = fixture();
+  await bad.start();
+  bad.children[0].stdout.write('{bad json\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bad.sessions.snapshots().length, 0);
+  bad.sessions.close();
+
+  const f = fixture({ maxRecordBytes: 1000 });
+  try {
     await f.start();
-    f.children[0].stdout.write(write);
+    f.children[0].stdout.write('x'.repeat(600));
+    f.children[0].stdout.write(`${'y'.repeat(600)}\n`);
+    f.children[0].emitRecord({ type: 'message_end', message: { role: 'assistant', content: 'after' } });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.sessions.snapshots().length, 0);
-    f.sessions.close();
-  }
+    const [snapshot] = f.sessions.snapshots();
+    assert.deepEqual(snapshot.messages.map(m => m.text), ['[Some Pi output was too large to show here]', 'after']);
+  } finally { f.sessions.close(); }
+});
+
+test('an oversized history still opens the conversation, with a note', async () => {
+  const f = fixture({ maxRecordBytes: 1000,
+    reply: r => r.type === 'get_messages' ? { messages: [{ role: 'user', content: 'z'.repeat(2000) }] } : undefined });
+  try {
+    await f.start();
+    assert.deepEqual(f.sessions.snapshots()[0].messages.map(m => m.text), ['[Earlier messages are too large to show here]']);
+  } finally { f.sessions.close(); }
+});
+
+test('a session switch inside Pi retires the old epoch', async () => {
+  let piSession = 'first';
+  const f = fixture({ reply: r => r.type === 'get_state' ? { sessionId: piSession, sessionFile: `/sessions/${piSession}.jsonl` } : undefined });
+  try {
+    const target = await f.start();
+    piSession = 'second';
+    f.children[0].emitRecord({ type: 'agent_settled' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const [snapshot] = f.sessions.snapshots();
+    assert.notEqual(snapshot.epoch, target.epoch);
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: 'old', mode: 'steer' }), /Stale/);
+  } finally { f.sessions.close(); }
+});
+
+test('dialogs are shown unchanged or cancelled; an answer succeeds only once written', async () => {
+  const f = fixture();
+  try {
+    const target = await f.start(), child = f.children[0];
+    child.emitRecord({ type: 'extension_ui_request', id: 'long', method: 'select', title: 'Pick', options: ['ok', 'o'.repeat(2001)] });
+    child.emitRecord({ type: 'extension_ui_request', id: 'prefill', method: 'editor', title: 'Edit', prefill: 'p'.repeat(8001) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.records.filter(r => r.type === 'extension_ui_response').map(r => [r.id, r.cancelled]), [['long', true], ['prefill', true]]);
+    assert.match(f.sessions.snapshots()[0].status, /too large/);
+    assert.equal(f.sessions.snapshots()[0].waiting, false);
+    child.emitRecord({ type: 'extension_ui_request', id: 'timed', method: 'confirm', title: 'Sure?', timeout: 60000 });
+    await new Promise(resolve => setImmediate(resolve));
+    let written;
+    const write = child.stdin._write;
+    child.stdin._write = (chunk, encoding, done) => { written = () => write.call(child.stdin, chunk, encoding, done); };
+    let settled = false;
+    const answer = f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'timed', confirmed: true })
+      .then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false, 'success waits until the answer is written');
+    written();
+    await answer;
+    assert.equal(settled, true);
+  } finally { f.sessions.close(); }
 });

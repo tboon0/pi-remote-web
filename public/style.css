@@ -93,7 +93,8 @@ pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; 
 .chat-footer > * { max-width: 48rem; margin-left: auto; margin-right: auto; }
 #operation { margin-bottom: .6rem; max-height: 30dvh; overflow-y: auto; }
 #operation-status { margin: 0; }
-#resolve { margin-top: .5rem; width: 100%; }
+#uncertain p { margin: 0; }
+#uncertain button { margin-top: .5rem; }
 #draft { max-height: 35dvh; min-height: 44px; overflow-y: auto; }
 .composer-row { display: flex; gap: .5rem; margin-top: .5rem; }
 .composer-row select { flex: 1; min-width: 0; font-size: .85rem; padding: .4rem .6rem; }

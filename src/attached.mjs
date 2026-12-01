@@ -1,10 +1,15 @@
-import { timingSafeEqual } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
-import { LIMITS, OperationError, isObject, isText, isUuid } from './util.mjs';
+import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, isNonce, newNonce, proof, sameProof } from './agent-auth.mjs';
+import { LIMITS, OperationError, hasOnly, isObject, isText, isUuid } from './util.mjs';
 
 const ROLES = ['user', 'assistant', 'toolResult'];
-const sameSecret = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) &&
-  timingSafeEqual(Buffer.from(a), Buffer.from(b));
+// The extension reports failures as codes. Its own text never reaches the browser.
+const RESULT_ERRORS = {
+  stale: 'Stale target',
+  conflict: 'Operation ID conflict',
+  limit: 'Operation limit reached; restart to continue',
+  rejected: 'Pi rejected the command; check the terminal',
+};
 
 // A state snapshot from the extension. The server replaces, never appends, its copy.
 export function validateState(s) {
@@ -17,22 +22,31 @@ export function validateState(s) {
 }
 
 // Terminal sessions that ran `/remote-web attach`. The extension connects out to this
-// hub over loopback with the agent token; the browser never sees that token.
+// hub over loopback, and each side proves it knows the agent token (see agent-auth.mjs).
+// The browser never sees that token.
 export function createAttachedHub({ agentToken, allowedHosts, commandTimeoutMs = 15000 }) {
   const sessions = new Map(), inflight = new Map();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 6 * 1024 * 1024, perMessageDeflate: false });
+  const challenges = new WeakMap();
 
   function upgrade(req, socket, head) {
     if (req.url !== '/agent' || req.headers.origin !== undefined || !allowedHosts().includes(req.headers.host) ||
-        !sameSecret(req.headers.authorization, `Bearer ${agentToken}`) || wss.clients.size >= 32) {
+        req.headers.authorization !== undefined || !isNonce(req.headers[NONCE_HEADER]) || wss.clients.size >= 32) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       return;
     }
-    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
+    challenges.set(req, newNonce());
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
   }
 
-  wss.on('connection', ws => {
-    let identity, alive = true, frames = 0, window = Date.now();
+  wss.on('headers', (headers, req) => {
+    headers.push(`${PROOF_HEADER}: ${proof(agentToken, 'service', req.headers[NONCE_HEADER])}`,
+      `${CHALLENGE_HEADER}: ${challenges.get(req)}`);
+  });
+
+  wss.on('connection', (ws, req) => {
+    let identity, authenticated = false, alive = true, frames = 0, window = Date.now();
+    const expected = proof(agentToken, 'extension', challenges.get(req), req.headers[NONCE_HEADER]);
     const initial = setTimeout(() => { if (!identity) ws.terminate(); }, 10000);
     const heartbeat = setInterval(() => { if (!alive) return ws.terminate(); alive = false; ws.ping(); }, 30000);
     ws.on('error', () => {});
@@ -42,19 +56,25 @@ export function createAttachedHub({ agentToken, allowedHosts, commandTimeoutMs =
       if (binary || ++frames > 100) return ws.close(1008, 'Invalid frame');
       let message;
       try { message = JSON.parse(data.toString()); } catch { return ws.close(1008, 'Invalid JSON'); }
-      if (message?.type === 'state') {
+      if (!authenticated) {
+        // The first frame must prove the token. Nothing else is read or sent before it.
+        if (message?.type !== 'auth' || !hasOnly(message, ['type', 'proof']) || !sameProof(message.proof, expected)) {
+          return ws.close(1008, 'Invalid proof');
+        }
+        authenticated = true;
+      } else if (message?.type === 'state') {
         const state = validateState(message.session);
         if (!state || (identity && (identity.id !== state.id || identity.epoch !== state.epoch)) ||
             (sessions.has(state.id) && sessions.get(state.id).ws !== ws)) return ws.close(1008, 'Invalid session identity or state');
         identity = { id: state.id, epoch: state.epoch };
         clearTimeout(initial);
         sessions.set(state.id, { state, ws });
-      } else if (message?.type === 'result' && identity && isUuid(message.id) && typeof message.ok === 'boolean' &&
-                 (message.error === undefined || isText(message.error, 2000))) {
+      } else if (message?.type === 'result' && identity && hasOnly(message, ['type', 'id', 'ok', 'code']) && isUuid(message.id) &&
+                 typeof message.ok === 'boolean' && (message.code === undefined || Object.hasOwn(RESULT_ERRORS, message.code))) {
         const operation = inflight.get(message.id);
         if (operation?.ws !== ws) return;
         if (message.ok) operation.settle(null, {});
-        else operation.settle(new OperationError(message.error || 'Pi rejected the command', { unknown: message.unknown === true }));
+        else operation.settle(new OperationError(RESULT_ERRORS[message.code ?? 'rejected']));
       } else ws.close(1008, 'Invalid message');
     });
     ws.on('close', () => {

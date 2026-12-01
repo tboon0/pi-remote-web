@@ -23,6 +23,10 @@
     <button id="logout" type="button" class="secondary small" hidden>Log out</button>
   </header>
   <p id="error" class="error banner" role="alert" hidden></p>
+  <section id="uncertain" class="error banner" role="alert" hidden aria-label="Outcome unknown">
+    <p id="uncertain-text"></p>
+    <button id="uncertain-resolve" type="button" class="secondary wide">I checked; allow new changes</button>
+  </section>
 
   <main id="views">
     <section id="login-panel" class="view scroll" hidden aria-labelledby="login-title">
@@ -55,7 +59,6 @@
       <div class="scroll project-scroll">
         <button id="new-session" type="button" class="wide">+ New conversation</button>
         <p id="manager-status" class="muted" role="status"></p>
-        <button id="manager-resolve" type="button" class="secondary wide" hidden>I checked the conversation list; allow another request</button>
         <div id="project-live-section" hidden>
           <h2 class="section-title">Live in this project</h2>
           <ul id="project-live-list" class="card-list"></ul>
@@ -88,7 +91,6 @@
       <div class="chat-footer">
         <section id="operation" hidden aria-label="Command outcome">
           <p id="operation-status" role="alert"></p>
-          <button id="resolve" type="button" hidden>I checked the terminal; allow a new command</button>
         </section>
         <form id="composer">
           <label for="draft" class="visually-hidden">Message</label>

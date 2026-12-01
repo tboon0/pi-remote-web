@@ -141,7 +141,7 @@ export async function start(config) {
   let app;
   const sessions = createSessions({
     projects, check, cliPath: config.pi.cliPath, maxProcesses: config.maxProcesses,
-    listSessions: cwd => SessionManager.list(cwd),
+    listSessions: (cwd, signal) => SessionManager.list(cwd, undefined, undefined, signal),
     isAttached: id => app?.isAttached(id) ?? false,
   });
   app = createServer(config, { sessions });
@@ -152,13 +152,16 @@ export async function start(config) {
   return { app, projects };
 }
 
+// A running service holds the saved port. On the first run only the chosen port matters.
+export const portsToCheck = (savedPort, chosenPort) =>
+  [...new Set([savedPort, chosenPort ?? savedPort ?? DEFAULT_PORT].filter(Boolean))];
+
 export async function main(args = process.argv.slice(2)) {
   const options = parseArgs(args);
   if (options.help) { console.log(USAGE); return; }
   const path = configPath();
-  const savedPort = existsSync(path) ? loadConfig(path).port : DEFAULT_PORT;
-  const ports = new Set([savedPort, options.port ?? savedPort]);
-  for (const port of ports) {
+  const savedPort = existsSync(path) ? loadConfig(path).port : undefined;
+  for (const port of portsToCheck(savedPort, options.port)) {
     if (await portInUse(port)) throw new Error(`Port ${port} is in use. Stop the running service before you start or change settings.`);
   }
   const config = await prepare(options, { path, prompts: terminalPrompts });

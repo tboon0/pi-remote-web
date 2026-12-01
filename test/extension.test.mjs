@@ -8,6 +8,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import remoteWeb from '../extension/index.mjs';
+import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, newNonce, proof } from '../src/agent-auth.mjs';
 import { createConfig } from '../src/config.mjs';
 import { createServer } from '../src/server.mjs';
 import { messageText } from '../src/util.mjs';
@@ -56,19 +57,55 @@ test('text projection drops reasoning, image data and tool arguments', () => {
   assert.equal(messageText({ content: 'x'.repeat(9000) }).length, 8000);
 });
 
-test('explicit attach, token auth, dedupe across reconnects, stale epochs and detach', async t => {
+// A stand-in for the service's side of the handshake. `token` is what it claims to know.
+function fakeService(t, token) {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  const challenges = new WeakMap();
+  server.on('headers', (headers, req) => {
+    challenges.set(req, newNonce());
+    headers.push(`${PROOF_HEADER}: ${proof(token(), 'service', req.headers[NONCE_HEADER])}`, `${CHALLENGE_HEADER}: ${challenges.get(req)}`);
+  });
+  const expected = req => proof(token(), 'extension', challenges.get(req), req.headers[NONCE_HEADER]);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return { server, expected };
+}
+
+test('an impostor on the port gets no proof, no transcript and cannot send commands', async t => {
+  const { server } = fakeService(t, () => 'a guessed token');
   await once(server, 'listening');
-  const config = useConfig(t, server.address().port);
+  useConfig(t, server.address().port);
+  const p = fakePi();
+  const frames = [];
+  let connections = 0;
+  server.on('connection', ws => { connections++; ws.on('message', raw => frames.push(raw.toString())); });
+  t.after(() => p.events.get('session_shutdown')());
+  await p.run('attach');
+  await until(() => connections >= 1);
+  await pause(100);
+  assert.deepEqual(frames, []);
+  assert.equal(p.sent.length, 0);
+});
+
+test('explicit attach, mutual proof, dedupe across reconnects, stale epochs and detach', async t => {
+  let config;
+  const { server, expected } = fakeService(t, () => config.agentToken);
+  await once(server, 'listening');
+  config = useConfig(t, server.address().port);
   const p = fakePi();
   let socket, connections = 0;
   const frames = [];
-  t.after(async () => { p.events.get('session_shutdown')(); socket?.terminate(); await new Promise(resolve => server.close(resolve)); });
+  t.after(async () => { p.events.get('session_shutdown')(); socket?.terminate(); });
   server.on('connection', (ws, req) => {
     connections++;
     socket = ws;
-    assert.equal(req.headers.authorization, `Bearer ${config.agentToken}`);
-    ws.on('message', raw => frames.push(JSON.parse(raw)));
+    assert.equal(req.headers.authorization, undefined, 'the token never crosses the wire');
+    let first = true;
+    ws.on('message', raw => {
+      const frame = JSON.parse(raw);
+      if (first) assert.deepEqual(frame, { type: 'auth', proof: expected(req) });
+      first = false;
+      frames.push(frame);
+    });
   });
   await pause(30);
   assert.equal(connections, 0, 'loading the extension shares nothing');

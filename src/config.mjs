@@ -22,7 +22,8 @@ export function configPath() {
   return process.env.PI_REMOTE_WEB_CONFIG || join(homedir(), '.config', 'pi-remote-web', 'config.json');
 }
 
-export const localOrigin = port => `http://127.0.0.1:${port}`;
+// Browsers leave out the default port, so port 80 has no `:80` in Host or Origin.
+export const localOrigin = port => new URL(`http://127.0.0.1:${port}`).origin;
 
 export function hashCredentials(username, password) {
   if (!validUsername(username)) throw new Error('Username must be 1–64 ASCII letters, digits, _, ., @ or -');

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expandDirectory, parseArgs, prepare } from '../src/cli.mjs';
+import { expandDirectory, parseArgs, portsToCheck, prepare } from '../src/cli.mjs';
 import { loadConfig, verifyCredentials } from '../src/config.mjs';
 import { discoverPi } from '../src/pi-install.mjs';
 import { PASSWORD } from './helpers.mjs';
@@ -38,6 +38,13 @@ test('options are explicit; passwords are never accepted as arguments', () => {
     ['--remote-origin', 'http://mac.tailnet.ts.net'], ['--remote-origin', 'https://a.ts.net', '--local-only']]) {
     assert.throws(() => parseArgs(args), JSON.stringify(args));
   }
+});
+
+test('the first run checks only the chosen port; later runs also check the saved one', () => {
+  assert.deepEqual(portsToCheck(undefined, 9000), [9000]);
+  assert.deepEqual(portsToCheck(undefined, undefined), [8787]);
+  assert.deepEqual(portsToCheck(8787, 9000), [8787, 9000]);
+  assert.deepEqual(portsToCheck(9000, undefined), [9000]);
 });
 
 test('first run defaults the root to the current folder and stores only a hash', async t => {

@@ -37,6 +37,9 @@ test('ledger runs once per ID, shares results, refuses changed payloads and neve
   await assert.rejects(ledger.run('y', [1], effect), /limit/);
   assert.deepEqual(await ledger.run('x', [1], effect), { n: 1 });
   assert.equal(calls, 1);
+  const ordered = new Ledger(2);
+  assert.deepEqual(await ordered.run('k', { a: 1, b: 'two' }, () => 'first'), 'first');
+  assert.deepEqual(await ordered.run('k', { b: 'two', a: 1 }, () => 'again'), 'first', 'key order does not matter');
   const failing = new Ledger(5);
   let failures = 0;
   const fail = () => { failures++; throw new Error('secret'); };

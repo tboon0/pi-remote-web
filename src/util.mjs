@@ -17,11 +17,13 @@ export const isText = (value, max) => typeof value === 'string' && value.length 
 export const isFilled = (value, max) => isText(value, max) && value.trim().length > 0;
 
 // An error whose message is safe to show in the browser. `unknown` means Pi may or may
-// not have received the request; callers must never retry it automatically.
+// not have received the request; callers must never retry it automatically. `code` names
+// the error on the extension socket, so the server never forwards a peer's own text.
 export class OperationError extends Error {
-  constructor(message, { unknown = false } = {}) {
+  constructor(message, { unknown = false, code } = {}) {
     super(message);
     this.unknown = unknown;
+    this.code = code;
   }
 }
 

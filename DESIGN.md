@@ -14,7 +14,7 @@ The service runs as the user and is trusted. It is not a relay and adds no end-t
 
 - Browser-started sessions: one Pi process per conversation, in RPC mode, spawned with the normal CLI so the user's providers, extensions and project trust apply. No resource-disabling flags.
 - Attached sessions: a terminal Pi session that ran `/remote-web attach`. Prompt, steer/follow-up, abort and rename only.
-- Standard RPC dialogs (select, confirm, input, editor) can be answered from the browser. Any other extension UI request is cancelled and the session shows as blocked.
+- Standard RPC dialogs (select, confirm, input, editor) can be answered from the browser. They are shown unchanged or not at all: a dialog over the size limits, or any other extension UI request, is cancelled and the session shows as blocked. In RPC mode Pi's `ctx.ui.custom()` returns `undefined` without a request, so the service never sees it.
 - Out of scope: shell or file routes, arbitrary paths from the browser, transcript storage, schedules, public relays, changes to Pi's session storage or UI.
 
 ## Configuration
@@ -49,20 +49,31 @@ All routes need an exact `Host`; requests that change state need the matching `O
 | `POST /api/sessions` | `{id, generation, projectId, archiveId?}`: start or resume |
 | `POST /api/command` | `{id, sessionId, epoch, action, ...}` with `action` one of prompt, abort, stop, rename, answer |
 
-Every `POST /api/sessions` and `/api/command` goes through one server ledger keyed by the request's UUID. An identical retry shares the first result; a changed payload with the same ID is refused; entries are never evicted, so the ledger refuses new requests when full (10,000) instead of forgetting old ones. `generation` changes on restart, and `epoch` changes on every attach or start, so requests aimed at an older target fail.
+Every `POST /api/sessions` and `/api/command` goes through one server ledger keyed by the request's UUID. An identical retry shares the first result; a changed payload with the same ID is refused; entries are never evicted, so the ledger refuses new requests when full (10,000) instead of forgetting old ones. The ledger keeps only a SHA-256 hash of each payload (keys sorted), never the prompt or answer text. `generation` changes on restart, and `epoch` changes on every attach or start, so requests aimed at an older target fail. A browser-started process also gets a new `epoch` when it switches to another Pi session (an extension command can do this); the service checks with `get_state` after each prompt and each `agent_settled`.
 
-Success means "submitted to Pi", not "finished". A timeout or disconnect returns `unknown: true`. The browser then blocks new commands until the user confirms they checked, and never retries.
+Success means "submitted to Pi", not "finished". A timeout, disconnect or unreadable response is an unknown outcome. The browser then blocks every new change (prompts, stops, starts, answers, renames) until the user confirms they checked, and never retries. It sends one change at a time.
 
 Error messages reach the browser only when the code created them as safe (`OperationError`). Other errors become "Request failed", because system and SDK errors can hold paths or transcript text.
 
 ## Attached-session protocol
 
-The extension connects to `ws://127.0.0.1:<port>/agent` with `Authorization: Bearer <agentToken>` and no `Origin`. It sends `{type: 'state', session: {id, epoch, name, cwd, busy, waiting, messages, live}}`; the server replaces its copy each time. A socket owns one session identity. The server forwards `{type: 'command', ...}` and waits for `{type: 'result', id, ok, error?, unknown?}`. The extension keeps its own ledger per attachment, so a retry after a reconnect never runs twice.
+The extension connects to `ws://127.0.0.1:<port>/agent` with no `Origin`. The token never crosses the wire; each side proves it knows it with HMAC-SHA256:
+
+1. The extension sends a random nonce in `X-Pi-Remote-Web-Nonce`.
+2. The service answers the upgrade with `X-Pi-Remote-Web-Proof: HMAC(token, service, nonce)` and a random `X-Pi-Remote-Web-Challenge`. The extension drops the connection unless the proof matches, so a process that takes the port while the service is down learns nothing and gets nothing.
+3. The extension's first frame is `{type: 'auth', proof: HMAC(token, extension, challenge, nonce)}`. The service reads nothing else before it.
+
+Then the extension sends `{type: 'state', session: {id, epoch, name, cwd, busy, waiting, messages, live}}`; the server replaces its copy each time. A socket owns one session identity. The server forwards `{type: 'command', ...}` and waits for `{type: 'result', id, ok, code?}`, where `code` is one of `stale`, `conflict`, `limit` or `rejected`. The server maps each code to a fixed message, so text from the extension never reaches the browser. The extension keeps its own ledger per attachment, so a retry after a reconnect never runs twice.
 
 ## Limits
 
-100 messages of 8,000 characters per session, 16,000-character prompts, 64 KiB request bodies, 6 MiB agent frames, 100 agent frames per second, 32 agent sockets, 32 browser sign-ins, 8 MiB RPC records, 15-second command timeout. Sign-in: 10 attempts per minute and 2 in parallel, globally, because forwarded client addresses cannot be trusted.
+100 messages of 8,000 characters per session, 16,000-character prompts, 64 KiB request bodies, 6 MiB agent frames, 100 agent frames per second, 32 agent sockets, 32 browser sign-ins, 15-second command timeout. RPC records over 8 MiB are dropped unread: a response is matched by the `id` Pi writes first and fails cleanly (oversized history loads as a note), and a dropped event leaves a note in the transcript. Listing previous conversations runs at most twice at once, 30 seconds each, and concurrent listings of one project share one scan. Sign-in: 10 attempts per minute and 2 in parallel, globally, because forwarded client addresses cannot be trusted.
 
 ## Testing
 
-Node's built-in test runner with a loopback server and a fake Pi: sign-in, origins, cookies, stale targets, duplicate requests, disconnects, timeouts, malformed input and project-root swaps. Real Pi on a phone over Tailscale still needs manual checks.
+Node's built-in test runner with a loopback server and a fake Pi: sign-in, origins, cookies, stale targets, duplicate requests, disconnects, timeouts, malformed input, project-root swaps and the extension handshake. Real Pi on a phone over Tailscale still needs manual checks.
+
+## Known limits
+
+- Cookies are scoped to hosts, not ports, so other web servers on `127.0.0.1` receive the local sign-in cookie. The remote origin has its own host and cookie.
+- The project checks and Pi's own path lookups are separate steps. Someone else who can rename folders under the root could swap a folder or session file in between. The root must be writable only by the user.

@@ -4,6 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
+import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, newNonce, proof, sameProof } from '../src/agent-auth.mjs';
 import { createServer } from '../src/server.mjs';
 import { validateState } from '../src/attached.mjs';
 import { OperationError } from '../src/util.mjs';
@@ -36,9 +37,20 @@ async function fixture(t, { config: extra, ...options } = {}) {
   const login = await request('/api/login', { method: 'POST', data: { username: 'owner', password: PASSWORD } });
   const cookie = login.headers['set-cookie'][0].split(';')[0];
   const auth = (path, opts = {}) => request(path, { ...opts, headers: { Cookie: cookie, ...opts.headers } });
-  const connect = (headers = {}) => new WebSocket(`ws://127.0.0.1:${port}/agent`, {
-    headers: { Authorization: `Bearer ${config.agentToken}`, ...headers },
-  });
+  // Connects like the extension: records whether the service proved the token, then
+  // sends its own proof (made with `proveWith`) as the first frame unless `skipProof`.
+  const connect = (headers = {}, { proveWith = config.agentToken, skipProof = false } = {}) => {
+    const nonce = newNonce();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/agent`, { headers: { [NONCE_HEADER]: nonce, ...headers } });
+    ws.once('upgrade', res => {
+      ws.serviceProven = sameProof(res.headers[PROOF_HEADER], proof(config.agentToken, 'service', nonce));
+      ws.challenge = res.headers[CHALLENGE_HEADER];
+    });
+    ws.once('open', () => {
+      if (!skipProof) ws.send(JSON.stringify({ type: 'auth', proof: proof(proveWith, 'extension', ws.challenge, nonce) }));
+    });
+    return ws;
+  };
   async function agent(id = 'session', epoch = randomUUID()) {
     const ws = connect();
     await once(ws, 'open');
@@ -112,13 +124,25 @@ test('state accepts tool results but not system messages', () => {
   assert.equal(validateState({ ...state, messages: [{ role: 'system', text: 'private prompt' }] }), null);
 });
 
-test('agent socket needs the token, loopback Host and no Origin', async t => {
+test('agent socket: mutual token proof, loopback Host, no Origin, no bearer token', async t => {
   const f = await fixture(t);
-  for (const headers of [{ Authorization: 'Bearer wrong' }, { Origin: 'http://127.0.0.1:8787' }, { Host: 'evil.example' }]) {
+  for (const headers of [{ [NONCE_HEADER]: 'short' }, { Authorization: `Bearer ${f.config.agentToken}` },
+    { Origin: 'http://127.0.0.1:8787' }, { Host: 'evil.example' }]) {
     const ws = f.connect(headers);
     const error = await new Promise(resolve => ws.once('error', resolve));
     assert.match(error.message, /401/);
   }
+  const good = f.connect();
+  await once(good, 'open');
+  assert.equal(good.serviceProven, true, 'the service proves the token before the extension shares anything');
+  good.close();
+  const wrong = f.connect({}, { proveWith: 'not the token' });
+  assert.equal((await once(wrong, 'close'))[0], 1008);
+  const unproven = f.connect({}, { skipProof: true });
+  await once(unproven, 'open');
+  unproven.send(JSON.stringify({ type: 'state', session: { id: 's', epoch: randomUUID(), name: '', cwd: '/', busy: false, waiting: false, messages: [], live: '' } }));
+  assert.equal((await once(unproven, 'close'))[0], 1008);
+  assert.deepEqual((await f.auth('/api/state')).body.sessions, []);
 });
 
 test('commands go to the owning agent once; retries share the result; stale targets fail', async t => {
@@ -132,14 +156,22 @@ test('commands go to the owning agent once; retries share the result; stale targ
   assert.deepEqual(JSON.parse((await received)[0]), { type: 'command', ...c, mode: 'steer' });
   b.ws.send(JSON.stringify({ type: 'result', id: c.id, ok: true })); // Not the owner: ignored.
   const retry = f.send(c);
-  a.ws.send(JSON.stringify({ type: 'result', id: c.id, ok: false, error: 'owner result' }));
-  assert.equal((await response).body.error, 'owner result');
-  assert.equal((await retry).body.error, 'owner result');
+  a.ws.send(JSON.stringify({ type: 'result', id: c.id, ok: false, code: 'conflict' }));
+  assert.equal((await response).body.error, 'Operation ID conflict');
+  assert.equal((await retry).body.error, 'Operation ID conflict');
   assert.equal(forwards, 1);
   assert.equal((await f.send({ ...c, text: 'changed' })).status, 409);
   assert.equal((await f.send(f.command(a.state, { epoch: randomUUID() }))).body.error, 'Stale target');
   assert.equal((await f.send(f.command(a.state, { sessionId: 'absent' }))).status, 409);
   assert.equal((await f.send(f.command(a.state, { action: 'stop', text: undefined }))).body.error, 'Not available for terminal sessions');
+  // Text from the extension never reaches the browser: a free-text error closes the socket.
+  const leak = f.command(b.state), forwarded = once(b.ws, 'message');
+  const leaked = f.send(leak);
+  await forwarded;
+  b.ws.send(JSON.stringify({ type: 'result', id: leak.id, ok: false, error: '/Users/someone/secret' }));
+  const body = (await leaked).body;
+  assert.equal(body.unknown, true);
+  assert.doesNotMatch(JSON.stringify(body), /secret/);
 });
 
 test('agent disconnect and timeout leave the outcome unknown, even after a late success', async t => {

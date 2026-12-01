@@ -5,8 +5,8 @@ let authenticated = false;
 let ready = false;
 let sessions = [];
 let service = { generation: null, projects: [] };
-let managerBusy = false;
-let managerUncertain = false;
+let mutating = false; // One change at a time.
+let uncertain = ''; // A change that may have reached Pi. Blocks every new change until the user checks.
 let archives = { projectId: '', list: [], state: 'idle' };
 let archiveLoad = 0;
 let resumeChoice = null;
@@ -117,7 +117,7 @@ function show(state) {
   if (route.view === 'chat') stickToBottom = true;
   if (route.view === 'project') {
     resumeChoice = null;
-    if (!managerUncertain) $('manager-status').textContent = '';
+    $('manager-status').textContent = '';
     archives = { projectId: route.projectId, list: archives.projectId === route.projectId ? archives.list : [], state: 'idle' };
   }
   if (route.view === 'settings') {
@@ -138,10 +138,9 @@ $('open-settings').addEventListener('click', () => go({ view: 'settings', sessio
 
 function controls() {
   const session = target();
-  const blocked = !authenticated || !fresh || !navigator.onLine || !session || loggingOut ||
-    operation?.state === 'submitting' || operation?.state === 'unknown';
-  $('send').disabled = blocked || !$('draft').value.trim();
-  $('abort').disabled = blocked || !session?.busy;
+  const locked = !authenticated || !fresh || !navigator.onLine || loggingOut || mutating || Boolean(uncertain);
+  $('send').disabled = locked || !session || !$('draft').value.trim();
+  $('abort').disabled = locked || !session?.busy;
   $('draft').disabled = !authenticated || !session || loggingOut;
   $('mode').disabled = !authenticated || !session || loggingOut;
   $('logout').disabled = loggingOut;
@@ -149,13 +148,17 @@ function controls() {
   $('connection').textContent = connection;
   $('connection').classList.toggle('bad', connection !== 'Connected');
   const project = service.projects.find((item) => item.id === route.projectId);
-  const managerBlocked = managerBusy || managerUncertain || !fresh || !project;
-  $('new-session').disabled = managerBlocked;
-  $('resume-session').disabled = managerBlocked || !resumeChoice || !$('resume-exclusive').checked;
+  $('new-session').disabled = locked || !project;
+  $('resume-session').disabled = locked || !project || !resumeChoice || !$('resume-exclusive').checked;
   $('load-archives').disabled = !fresh || archives.state === 'loading';
-  $('manager-resolve').hidden = !managerUncertain;
-  $('close-session').disabled = !fresh || !started(session);
-  $('rename-save').disabled = !fresh || !session;
+  $('close-card').hidden = !started(session);
+  $('close-session').disabled = locked || !started(session);
+  $('rename-save').disabled = locked || !session;
+  for (const form of $('dialogs').children) {
+    for (const button of form.querySelectorAll('button')) button.disabled = locked || form.dataset.sent === 'true';
+  }
+  $('uncertain').hidden = !uncertain;
+  $('uncertain-text').textContent = uncertain;
 }
 
 function listCard({ title, meta, badge, pressed, disabled, onClick }) {
@@ -316,6 +319,7 @@ $('latest').addEventListener('click', () => {
   $('chat-scroll').scrollTo({ top: $('chat-scroll').scrollHeight, behavior: 'smooth' });
 });
 
+// Removes every private thing from the page, not just from view.
 function forgetSessions() {
   sessions = [];
   service = { generation: null, projects: [] };
@@ -323,8 +327,15 @@ function forgetSessions() {
   archiveLoad++;
   resumeChoice = null;
   awaitingSession = '';
-  $('dialogs').replaceChildren();
-  $('dialogs').dataset.signature = '';
+  operation = null;
+  for (const id of ['dialogs', 'messages', 'session-list', 'project-list', 'project-live-list', 'archive-list']) {
+    $(id).replaceChildren();
+    $(id).dataset.signature = '';
+  }
+  $('live').textContent = '';
+  $('operation-status').textContent = '';
+  $('resume-name').textContent = '';
+  if (uncertain) uncertain = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
   $('rename').value = '';
   $('session-action-status').textContent = '';
   $('manager-status').textContent = '';
@@ -336,10 +347,43 @@ function forgetSessions() {
 
 function showOperation() {
   $('operation').hidden = !operation;
-  $('resolve').hidden = operation?.state !== 'unknown';
-  $('operation').classList.toggle('error', operation?.state === 'unknown' || operation?.state === 'failed');
+  $('operation').classList.toggle('error', Boolean(operation?.failed));
   $('operation-status').textContent = operation ? `${operation.label}: ${operation.message}` : '';
   controls();
+}
+
+function signedOut(message) {
+  authenticated = false;
+  forgetSessions();
+  if (message) error(message);
+}
+
+// Sends one change to Pi. Returns { ok, data } or { ok: false, error }, or { unknown } when
+// Pi may have run it: a lost connection, a timeout or an unreadable answer. An unknown
+// outcome blocks all new changes until the user confirms they checked. Nothing is retried.
+// { stale } means the user signed out meanwhile, so the page must not show the result.
+async function mutate(path, payload, label) {
+  const version = generation;
+  mutating = true;
+  controls();
+  try {
+    let response, data;
+    try { ({ response, data } = await request(path, payload)); } catch { /* No readable answer. */ }
+    if (!response || data?.unknown === true || response.status >= 500 || typeof data?.ok !== 'boolean') {
+      uncertain = `${label}: outcome unknown. Pi may have received it. Check the conversation or terminal before you change anything else. Nothing was retried.`;
+      return { unknown: true };
+    }
+    if (version !== generation) return { stale: true };
+    if (response.status === 401) {
+      signedOut('Your sign-in expired. Sign in again.');
+      return { stale: true };
+    }
+    if (response.ok && data.ok) return { ok: true, data };
+    return { ok: false, error: typeof data.error === 'string' ? data.error : 'Request rejected.' };
+  } finally {
+    mutating = false;
+    render();
+  }
 }
 
 async function poll() {
@@ -417,51 +461,36 @@ async function submit(action) {
   const session = target();
   const text = $('draft').value;
   const draftKey = key(session);
-  const payload = Object.freeze({
+  const label = `${action === 'prompt' ? 'Prompt' : 'Stop'} to ${sessionTitle(session)}`;
+  operation = { label, message: 'Submitting… Do not repeat this command.' };
+  showOperation();
+  const result = await mutate('/api/command', {
     id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch,
     action, ...(action === 'prompt' ? { text, mode: $('mode').value } : {}),
-  });
-  const current = {
-    state: 'submitting', label: `${action === 'prompt' ? 'Prompt' : 'Stop'} to ${session.name || session.id}`,
-    message: 'Submitting… Do not repeat this command.',
-  };
-  operation = current;
-  showOperation();
-  try {
-    const { response, data } = await request('/api/command', payload);
-    if (operation !== current) return;
-    if (response.status === 401) {
-      authenticated = false;
-      forgetSessions();
-      error('Your sign-in expired. Sign in again before sending commands.');
+  }, label);
+  if (result.stale) return;
+  if (result.unknown) {
+    operation = null; // The banner at the top explains it. The draft is kept.
+  } else if (result.ok) {
+    operation = { label, message: 'Submitted to Pi — not confirmation of delivery or completion. Check the transcript or terminal.' };
+    if (action === 'prompt' && drafts.get(draftKey) === text) {
+      drafts.delete(draftKey);
+      if (key(target()) === draftKey && $('draft').value === text) setDraft('');
     }
-    if (data.unknown === true || response.status >= 500 || typeof data.ok !== 'boolean') throw new Error('unknown');
-    if (response.ok && data.ok) {
-      current.state = 'submitted';
-      current.message = 'Submitted to Pi — not confirmation of delivery or completion. Check the transcript or terminal.';
-      if (action === 'prompt' && drafts.get(draftKey) === text) {
-        drafts.delete(draftKey);
-        if (key(target()) === draftKey && $('draft').value === text) setDraft('');
-      }
-      stickToBottom = true;
-    } else {
-      current.state = 'failed';
-      current.message = `Rejected: ${typeof data.error === 'string' ? data.error : 'command was not accepted'}. Your draft is retained; no automatic retry.`;
-    }
-  } catch {
-    if (operation !== current) return;
-    current.state = 'unknown';
-    current.message = 'OUTCOME UNKNOWN. Pi may have received this command. Check the terminal before sending anything again. No automatic retry; your draft is retained.';
+    stickToBottom = true;
+  } else {
+    operation = { label, failed: true, message: `Rejected: ${result.error} Your draft is kept; nothing was retried.` };
   }
   showOperation();
 }
 
 $('composer').addEventListener('submit', (event) => { event.preventDefault(); void submit('prompt'); });
 $('abort').addEventListener('click', () => { void submit('abort'); });
-$('resolve').addEventListener('click', () => {
-  if (operation?.state !== 'unknown') return;
-  operation = null;
-  showOperation();
+$('uncertain-resolve').addEventListener('click', () => {
+  uncertain = '';
+  $('manager-status').textContent = '';
+  $('session-action-status').textContent = '';
+  controls();
 });
 
 $('logout').addEventListener('click', async () => {
@@ -519,37 +548,21 @@ async function loadArchives() {
 }
 
 async function manage(action) {
-  const projectId = route.projectId;
-  if (managerBusy || managerUncertain || !fresh || !projectId) return;
-  if (action === 'resume' && (!resumeChoice || !$('resume-exclusive').checked)) return;
-  managerBusy = true;
-  const version = generation;
+  controls();
+  if ($(action === 'resume' ? 'resume-session' : 'new-session').disabled) return;
+  const payload = { id: crypto.randomUUID(), generation: service.generation, projectId: route.projectId };
+  if (action === 'resume') payload.archiveId = resumeChoice.archiveId;
   $('manager-status').textContent = 'Working… Do not repeat this request.';
-  render();
-  try {
-    const payload = { id: crypto.randomUUID(), generation: service.generation, projectId };
-    if (action === 'resume') payload.archiveId = resumeChoice.archiveId;
-    const { response, data } = await request('/api/sessions', payload);
-    if (version !== generation) return;
-    if (!response.ok) {
-      if (data.unknown || response.status >= 500) managerUncertain = true;
-      throw new Error(data.unknown ? 'Outcome unknown. Inspect the conversation list before allowing another request.' : data.error || 'Request rejected.');
-    }
-    $('manager-status').textContent = '';
-    resumeChoice = null;
-    awaitingSession = data.sessionId;
-    managerBusy = false;
-    go({ view: 'chat', sessionId: data.sessionId });
-    void poll();
-  } catch (failure) {
-    if (failure.name === 'AbortError' || failure instanceof TypeError) managerUncertain = true;
-    if (version === generation) $('manager-status').textContent = managerUncertain ? 'Outcome unknown. Check the conversation list before allowing another request; nothing was retried.' : failure.message;
-  } finally {
-    managerBusy = false;
-    render();
-  }
+  const label = action === 'resume' ? `Resume ${resumeChoice.name}` : 'New conversation';
+  const result = await mutate('/api/sessions', payload, label);
+  if (result.stale) return;
+  $('manager-status').textContent = result.ok || result.unknown ? '' : result.error;
+  if (!result.ok) return;
+  resumeChoice = null;
+  awaitingSession = String(result.data.sessionId);
+  go({ view: 'chat', sessionId: awaitingSession });
+  void poll();
 }
-$('manager-resolve').addEventListener('click', () => { managerUncertain = false; $('manager-status').textContent = ''; render(); });
 $('new-session').addEventListener('click', () => void manage('create'));
 $('load-archives').addEventListener('click', () => void loadArchives());
 $('resume-session').addEventListener('click', () => void manage('resume'));
@@ -581,12 +594,15 @@ function renderDialogs(session) {
     const actions = element('div', 'actions');
     const status = element('p'); status.setAttribute('role', 'status');
     const send = async (answer) => {
-      for (const button of actions.children) button.disabled = true;
+      if (form.dataset.sent === 'true' || mutating || uncertain) return;
+      form.dataset.sent = 'true';
       status.textContent = 'Sending answer…';
-      try {
-        const { response, data } = await request('/api/command', { id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch, action: 'answer', dialogId: dialog.id, ...answer });
-        status.textContent = response.ok && data.ok ? 'Answer submitted.' : data.unknown ? 'Outcome unknown. Do not submit again until state refreshes.' : data.error || 'Answer rejected.';
-      } catch { status.textContent = 'Outcome unknown. Do not submit again until state refreshes.'; }
+      const result = await mutate('/api/command', { id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch,
+        action: 'answer', dialogId: dialog.id, ...answer }, `Answer to ${dialog.title || 'a Pi question'}`);
+      if (result.stale) return;
+      if (!result.ok && !result.unknown) form.dataset.sent = '';
+      status.textContent = result.ok ? 'Answer submitted.' : result.unknown ? '' : result.error;
+      controls();
     };
     for (const [label, answer] of dialog.method === 'confirm' ? [['Allow', { confirmed: true }], ['Deny', { confirmed: false }], ['Cancel', { cancelled: true }]] : [['Send answer', null], ['Cancel', { cancelled: true }]]) {
       const button = element('button', '', label); button.type = 'button';
@@ -599,21 +615,19 @@ function renderDialogs(session) {
 }
 
 async function sessionAction(action) {
+  controls();
   const session = target();
-  if (!session || !fresh) return;
-  if (action === 'stop' && !window.confirm('Close this conversation? Active work stops. You can resume it later from its project page.')) return;
+  if (!session || $(action === 'stop' ? 'close-session' : 'rename-save').disabled) return;
   const text = $('rename').value.trim();
   if (action === 'rename' && !text) return;
+  if (action === 'stop' && !window.confirm('Close this conversation? Active work stops. You can resume it later from its project page.')) return;
   $('session-action-status').textContent = 'Submitting…';
-  try {
-    const payload = { id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch, action,
-      ...(action === 'rename' ? { name: text } : {}) };
-    const { response, data } = await request('/api/command', payload);
-    const ok = response.ok && data.ok;
-    $('session-action-status').textContent = ok ? 'Submitted.' : data.error || 'Request rejected.';
-    if (ok && action === 'stop') go({ view: 'home' }, { replace: true });
-    await poll();
-  } catch { $('session-action-status').textContent = 'Outcome unknown. Check refreshed session state before trying again.'; }
+  const result = await mutate('/api/command', { id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch, action,
+    ...(action === 'rename' ? { name: text } : {}) }, `${action === 'stop' ? 'Close' : 'Rename'} ${sessionTitle(session)}`);
+  if (result.stale) return;
+  $('session-action-status').textContent = result.ok ? 'Submitted.' : result.unknown ? '' : result.error;
+  if (result.ok && action === 'stop') go({ view: 'home' }, { replace: true });
+  void poll();
 }
 $('rename-form').addEventListener('submit', (event) => { event.preventDefault(); void sessionAction('rename'); });
 $('close-session').addEventListener('click', () => void sessionAction('stop'));

@@ -71,10 +71,14 @@ Loading the extension shares nothing. `/remote-web detach` stops sharing; `/remo
 - **Sign-in limits.** At most 10 attempts a minute, for all clients together. Someone who can reach the address can lock you out for a minute; they cannot get in without the password.
 - **No saved transcripts.** The app keeps at most 100 recent messages per session in memory. Pi still saves its own session history. Tool output can contain secrets.
 - **"Submitted" means sent to Pi**, not finished. After a timeout or disconnect the outcome is unknown. Check before you send again. Nothing retries automatically.
-- **Project root is not a sandbox.** It limits which folders you can pick, not what Pi tools can do. Pi's own project-trust checks still apply.
+- **Project root is not a sandbox.** It limits which folders you can pick, not what Pi tools can do. Pi's own project-trust checks still apply. The root and its folders must belong to you alone: someone else who can rename or replace folders there could make Pi open a different folder or session from the one the app checked.
+- **Other local web servers see the local sign-in cookie.** Browsers send cookies for `127.0.0.1` to every port on it, so any other web server you run on this computer receives the cookie of the local address. Sign out of the local address when you are done, or use only the Tailscale address. The remote address has its own cookie, which goes only to that host.
+- **Shared computers.** The terminal extension and the service each prove they know a shared secret before either sends anything, so another user cannot pose as the service. Still, run it only on a computer where you trust the other accounts.
 - Don't resume a conversation that is still open in another terminal. The app asks you to confirm because it cannot always detect this.
+- **Dialogs.** Select, confirm, input and editor dialogs appear in the browser exactly as Pi sent them. A dialog too large to show unchanged is cancelled, and the conversation shows as blocked. Custom extension UI (`ctx.ui.custom()`) does nothing in sessions started from the browser: in that mode Pi returns no value and sends nothing the app can show.
+- **Very long conversations.** Pi output larger than 8 MiB in one piece is not shown; a note marks the gap.
 
-Not supported yet: custom extension dialogs (they are cancelled and shown as blocked), push notifications, reliable background use on Android, images, Markdown rendering, model switching.
+Not supported yet: push notifications, reliable background use on Android, images, Markdown rendering, model switching.
 
 ## Development
 

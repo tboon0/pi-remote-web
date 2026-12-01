@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConfig, loadConfig, saveConfig, validateConfig, validateRemoteOrigin, verifyCredentials } from '../src/config.mjs';
+import { createConfig, loadConfig, saveConfig, validateConfig, validateRemoteOrigin, verifyCredentials, localOrigin } from '../src/config.mjs';
 import { PASSWORD, testConfig } from './helpers.mjs';
 
 const pi = { cliPath: '/pi/dist/cli.js', sdkPath: '/pi/dist/index.js' };
@@ -35,6 +35,11 @@ test('password minimum is 12 characters, counted as characters not bytes', t => 
     assert.throws(() => createConfig(path, { username: 'owner', password, root: '/tmp', pi }), /at least 12 characters/);
   }
   assert.doesNotThrow(() => createConfig(path, { username: 'owner', password: '😀'.repeat(12), root: '/tmp', pi }));
+});
+
+test('the local origin matches what browsers send, also on port 80', () => {
+  assert.equal(localOrigin(8787), 'http://127.0.0.1:8787');
+  assert.equal(localOrigin(80), 'http://127.0.0.1');
 });
 
 test('remote origin must be an exact HTTPS host name', () => {

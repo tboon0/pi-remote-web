@@ -3,12 +3,27 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
-import { LIMITS, OperationError, messageText } from './util.mjs';
+import { LIMITS, OperationError, isText, messageText } from './util.mjs';
 
 const ROLES = ['user', 'assistant', 'toolResult'];
 const DIALOGS = ['select', 'confirm', 'input', 'editor'];
 const PASSIVE_UI = ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_text'];
+const MAX_DIALOGS = 16;
+const MAX_SCANS = 2; // Listing previous conversations reads every session file of a project.
 const unknown = message => new OperationError(message, { unknown: true });
+const tooLarge = () => new OperationError('Pi response too large', { code: 'tooLarge' });
+
+// A dialog the browser can show exactly as Pi sent it, or null. Nothing is shortened:
+// a shortened option or prefill would send Pi different text from what it asked about.
+function dialogFrom(record) {
+  const { id, method } = record;
+  const title = record.title ?? '', message = record.message ?? '', prefill = record.prefill ?? '';
+  const options = method === 'select' ? record.options : [];
+  if (!isText(id, 200) || !id || !isText(title, 2000) || !isText(message, LIMITS.messageText) ||
+      !isText(prefill, LIMITS.dialogValue) || !Array.isArray(options) || options.length > 100 ||
+      (method === 'select' && !options.length) || !options.every(option => isText(option, 2000))) return null;
+  return { id, method, title, message, prefill, options: [...options] };
+}
 
 // Sessions started from the browser. Each one is a Pi process in RPC mode, spawned with
 // the normal CLI so the user's providers, extensions and project trust all apply.
@@ -17,9 +32,9 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
   if (!isAbsolute(cliPath) || typeof listSessions !== 'function' ||
       !Number.isInteger(maxProcesses) || maxProcesses < 1 || maxProcesses > 32) throw new Error('Invalid session settings');
   const byId = new Map(projects.map(project => [project.id, project]));
-  const workers = new Map(), archives = new Map(), processes = new Set();
+  const workers = new Map(), archives = new Map(), processes = new Set(), listings = new Map();
   const generation = randomUUID();
-  let closed = false;
+  let closed = false, scans = 0;
 
   const snapshots = () => [...workers.values()].filter(w => !w.stopping).map(w => structuredClone(w.state));
   const project = id => {
@@ -29,12 +44,19 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     return found;
   };
 
+  // At most MAX_SCANS listings run at once, each with a time limit.
+  async function scan(cwd) {
+    if (scans >= MAX_SCANS) throw new OperationError('Busy reading previous conversations; try again');
+    scans++;
+    try { return await listSessions(cwd, AbortSignal.timeout(30000)); } finally { scans--; }
+  }
+
   function launch(target, path) {
     project(target.id); // Archive lookup is asynchronous; check again right before spawn.
     if (closed) throw new OperationError('Service is stopping');
     if (processes.size >= maxProcesses) throw new OperationError('Session limit reached');
     if (path && [...workers.values()].some(w => w.path === path)) throw new OperationError('Session already running');
-    const id = randomUUID(), epoch = randomUUID();
+    const id = randomUUID();
     const args = [cliPath, '--mode', 'rpc', ...(path ? ['--session', path] : [])];
     const env = { ...process.env };
     delete env.PI_SESSION_ID;
@@ -42,33 +64,97 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     const child = spawn(process.execPath, args, { cwd: target.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     processes.add(child);
     const w = {
-      path, pending: new Map(), dialogs: new Map(), stopping: false,
-      state: { id, epoch, kind: 'started', projectId: target.id, name: target.name, cwd: target.cwd,
+      path, piSessionId: undefined, pending: new Map(), dialogs: new Map(), stopping: false,
+      state: { id, epoch: randomUUID(), kind: 'started', projectId: target.id, name: target.name, cwd: target.cwd,
         busy: false, waiting: false, status: 'starting', messages: [], live: '', dialogs: [] },
     };
     workers.set(id, w);
     child.once('exit', () => { processes.delete(child); workers.delete(id); });
     child.once('error', () => { if (!child.pid) { processes.delete(child); workers.delete(id); } });
 
-    let ended = false, buffer = '';
-    const decoder = new StringDecoder('utf8');
+    let ended = false;
     function finish() {
       if (ended) return;
       ended = true;
       for (const pending of w.pending.values()) { clearTimeout(pending.timer); pending.reject(unknown('Pi disconnected; outcome unknown')); }
-      w.pending.clear(); w.dialogs.clear(); w.stopping = true;
+      w.pending.clear(); clearDialogs(w); w.stopping = true;
     }
-    function write(record, done) {
-      if (ended || child.stdin.destroyed || child.stdin.writableLength > 1024 * 1024) throw unknown('Pi unavailable; outcome unknown');
-      child.stdin.write(`${JSON.stringify(record)}\n`, done);
+    // Resolves once the record is handed to the pipe. A failure before that means Pi
+    // never got it; a failure after it leaves the outcome unknown.
+    function write(record) {
+      return new Promise((resolve, reject) => {
+        if (ended || child.stdin.destroyed) throw new OperationError('Pi is not running');
+        if (child.stdin.writableLength > 1024 * 1024) throw new OperationError('Pi is not reading input; try again later');
+        child.stdin.write(`${JSON.stringify(record)}\n`, error => error ? reject(unknown('Pi disconnected; outcome unknown')) : resolve());
+      });
     }
     w.request = record => new Promise((resolve, reject) => {
       const requestId = randomUUID();
       const timer = setTimeout(() => { w.pending.delete(requestId); reject(unknown('Pi timed out; outcome unknown')); }, timeoutMs);
       w.pending.set(requestId, { resolve, reject, timer });
-      try { write({ ...record, id: requestId }); } catch (error) { clearTimeout(timer); w.pending.delete(requestId); reject(error); }
+      write({ ...record, id: requestId }).catch(error => { clearTimeout(timer); w.pending.delete(requestId); reject(error); });
     });
     w.respond = response => write({ type: 'extension_ui_response', ...response });
+
+    // Shows a note in place of output that could not be shown.
+    function note(text) {
+      w.state.messages = [...w.state.messages, { role: 'assistant', text }].slice(-LIMITS.messages);
+    }
+
+    async function loadHistory() {
+      try {
+        const history = await w.request({ type: 'get_messages' });
+        w.state.messages = (history?.messages ?? []).filter(m => ROLES.includes(m?.role)).slice(-LIMITS.messages)
+          .map(m => ({ role: m.role, text: messageText(m) }));
+      } catch (error) {
+        if (error?.code !== 'tooLarge') throw error;
+        w.state.messages = [];
+        note('[Earlier messages are too large to show here]');
+      }
+    }
+
+    // Reads which Pi session this process holds. An extension command run by a prompt
+    // can switch the process to another session; then the old epoch is retired, so a
+    // request aimed at the old conversation cannot reach the new one.
+    async function sync() {
+      const state = await w.request({ type: 'get_state' });
+      if (ended) throw unknown('Pi disconnected; outcome unknown');
+      const switched = w.piSessionId !== undefined && (state?.sessionId ?? null) !== w.piSessionId;
+      w.piSessionId = state?.sessionId ?? null;
+      w.path = state?.sessionFile ?? w.path;
+      if (switched) {
+        w.state.epoch = randomUUID();
+        clearDialogs(w);
+        await loadHistory();
+      }
+      w.state.name = String(state?.sessionName ?? target.name).slice(0, LIMITS.name);
+    }
+    w.resync = () => {
+      if (w.syncing) { w.syncAgain = true; return; }
+      w.syncing = sync().catch(() => {}).finally(() => {
+        w.syncing = undefined;
+        if (w.syncAgain && !ended) { w.syncAgain = false; w.resync(); }
+      });
+    };
+
+    function dialog(record) {
+      const found = DIALOGS.includes(record.method) ? dialogFrom(record) : null;
+      if (!found || w.dialogs.size >= MAX_DIALOGS) {
+        // No browser form can show it faithfully. Cancel it visibly instead of hanging.
+        w.state.status = found ? 'blocked: too many open dialogs; one was cancelled'
+          : DIALOGS.includes(record.method) ? 'blocked: a dialog was too large to show and was cancelled'
+            : 'blocked: unsupported dialog was cancelled';
+        if (isText(record.id, 200) && record.id) w.respond({ id: record.id, cancelled: true }).catch(() => {});
+        return;
+      }
+      const entry = { dialog: found };
+      if (Number.isFinite(record.timeout) && record.timeout >= 0) {
+        entry.timer = setTimeout(() => dropDialog(w, found.id), Math.min(record.timeout, 2147483647));
+        entry.timer.unref?.();
+      }
+      w.dialogs.set(found.id, entry);
+      syncDialogs(w);
+    }
 
     function receive(record) {
       if (record.type === 'response') {
@@ -78,26 +164,11 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         if (record.success) pending.resolve(record.data);
         else pending.reject(new OperationError('Pi rejected the request'));
       } else if (record.type === 'extension_ui_request') {
-        if (DIALOGS.includes(record.method) && typeof record.id === 'string' && record.id && record.id.length <= 200 && w.dialogs.size < 16) {
-          w.dialogs.set(record.id, {
-            id: record.id, method: record.method,
-            title: String(record.title ?? '').slice(0, 2000), message: String(record.message ?? '').slice(0, LIMITS.messageText),
-            prefill: String(record.prefill ?? '').slice(0, LIMITS.dialogValue),
-            options: Array.isArray(record.options) ? record.options.slice(0, 100).map(v => String(v).slice(0, 2000)) : [],
-          });
-          if (Number.isFinite(record.timeout) && record.timeout >= 0) {
-            setTimeout(() => { w.dialogs.delete(record.id); syncDialogs(w); }, Math.min(record.timeout, 2147483647)).unref?.();
-          }
-          syncDialogs(w);
-        } else if (!PASSIVE_UI.includes(record.method)) {
-          // Custom terminal UI has no browser form. Cancel it visibly instead of hanging.
-          w.state.status = 'blocked: unsupported dialog was cancelled';
-          if (typeof record.id === 'string') w.respond({ id: record.id, cancelled: true });
-        }
+        if (!PASSIVE_UI.includes(record.method)) dialog(record);
       } else if (record.type === 'agent_start') {
         w.state.busy = true;
       } else if (record.type === 'agent_settled') {
-        w.state.busy = false; w.state.live = ''; w.dialogs.clear(); syncDialogs(w);
+        w.state.busy = false; w.state.live = ''; clearDialogs(w); w.resync();
       } else if (record.type === 'message_update' && record.assistantMessageEvent?.type === 'text_delta') {
         w.state.live = (w.state.live + String(record.assistantMessageEvent.delta)).slice(-LIMITS.messageText);
       } else if (record.type === 'message_end' && ROLES.includes(record.message?.role)) {
@@ -106,17 +177,40 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       }
     }
 
+    // A record over the size limit is dropped unread. Pi writes `id` first in each
+    // response, so a reply to one of this worker's requests is still matched and failed.
+    function oversized(prefix) {
+      for (const [requestId, pending] of w.pending) {
+        if (!prefix.includes(`"id":"${requestId}"`)) continue;
+        clearTimeout(pending.timer); w.pending.delete(requestId);
+        pending.reject(tooLarge());
+        return;
+      }
+      note('[Some Pi output was too large to show here]');
+    }
+
+    const decoder = new StringDecoder('utf8');
+    let buffer = '', bytes = 0, skipped = null;
     child.stdout.on('data', chunk => {
       try {
-        buffer += decoder.write(chunk);
-        let newline;
-        while ((newline = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          if (Buffer.byteLength(line) > maxRecordBytes) throw new Error('Oversized record');
+        let text = decoder.write(chunk);
+        while (text) {
+          const newline = text.indexOf('\n');
+          const piece = newline < 0 ? text : text.slice(0, newline);
+          text = newline < 0 ? '' : text.slice(newline + 1);
+          if (skipped !== null) {
+            if (skipped.length < 4096) skipped += piece.slice(0, 4096 - skipped.length);
+          } else {
+            buffer += piece;
+            bytes += Buffer.byteLength(piece);
+            if (bytes > maxRecordBytes) { skipped = buffer.slice(0, 4096); buffer = ''; bytes = 0; }
+          }
+          if (newline < 0) break;
+          if (skipped !== null) { const prefix = skipped; skipped = null; oversized(prefix); continue; }
+          const line = buffer;
+          buffer = ''; bytes = 0;
           receive(JSON.parse(line));
         }
-        if (Buffer.byteLength(buffer) > maxRecordBytes) throw new Error('Oversized record');
       } catch { w.stop(); }
     });
     child.stderr.on('data', () => {}); // Drain without keeping or logging possible secrets.
@@ -132,15 +226,10 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       child.once('exit', () => clearTimeout(timer));
     };
 
-    return w.request({ type: 'get_state' }).then(async state => {
-      if (ended) throw unknown('Pi disconnected; outcome unknown');
-      w.path = state?.sessionFile ?? path;
-      const history = await w.request({ type: 'get_messages' });
-      w.state.messages = (history?.messages ?? []).filter(m => ROLES.includes(m?.role)).slice(-LIMITS.messages)
-        .map(m => ({ role: m.role, text: messageText(m) }));
-      w.state.name = String(state?.sessionName ?? target.name).slice(0, LIMITS.name);
+    return sync().then(async () => {
+      await loadHistory();
       w.state.status = 'ready';
-      return { sessionId: id, epoch };
+      return { sessionId: id, epoch: w.state.epoch };
     }).catch(error => { w.stop(); throw error; });
   }
 
@@ -150,10 +239,16 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     snapshots,
     has: id => workers.has(id),
 
+    // Concurrent requests for one project share a single listing.
     async listArchives(projectId) {
       const target = project(projectId);
+      let listing = listings.get(target.cwd);
+      if (!listing) {
+        listing = scan(target.cwd).finally(() => listings.delete(target.cwd));
+        listings.set(target.cwd, listing);
+      }
       const result = [];
-      for (const entry of (await listSessions(target.cwd)).slice(0, 500)) {
+      for (const entry of (await listing).slice(0, 500)) {
         try {
           if (!entry?.cwd || realpathSync(entry.cwd) !== target.cwd || !isAbsolute(entry.path)) continue;
           const path = realpathSync(entry.path);
@@ -175,10 +270,12 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       if (archiveId === undefined) return launch(target);
       const archive = archives.get(archiveId);
       if (!archive || archive.projectId !== projectId) throw new OperationError('Unknown previous conversation');
-      const listed = await listSessions(target.cwd);
+      const listed = await scan(target.cwd); // A fresh listing, never a shared one: it decides what Pi opens.
       const entry = listed.find(e => e?.path && realpathSync(e.path) === archive.path && e.cwd && realpathSync(e.cwd) === target.cwd);
       if (!entry) throw new OperationError('Previous conversation no longer exists');
-      if (isAttached(entry.id)) throw new OperationError('Session already running');
+      if (isAttached(entry.id) || [...workers.values()].some(w => w.piSessionId === entry.id)) {
+        throw new OperationError('Session already running');
+      }
       return launch(target, archive.path);
     },
 
@@ -188,6 +285,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       switch (command.action) {
         case 'prompt':
           await w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode });
+          w.resync(); // A slash command can switch the session without an agent run.
           return {};
         case 'abort':
           await Promise.all([w.request({ type: 'clear_queue' }), w.request({ type: 'abort' })]);
@@ -200,7 +298,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
           w.state.name = command.name;
           return {};
         case 'answer': {
-          const dialog = w.dialogs.get(command.dialogId);
+          const dialog = w.dialogs.get(command.dialogId)?.dialog;
           if (!dialog) throw new OperationError('Dialog already answered or closed');
           const response = { id: dialog.id };
           if (command.cancelled === true) response.cancelled = true;
@@ -209,8 +307,8 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
                    (dialog.method !== 'select' || dialog.options.includes(command.value))) response.value = command.value;
           else throw new OperationError('Invalid answer');
           // Claim the dialog before writing, so a second browser cannot answer it too.
-          w.dialogs.delete(dialog.id); syncDialogs(w);
-          w.respond(response);
+          dropDialog(w, dialog.id);
+          await w.respond(response);
           return {};
         }
         default:
@@ -227,6 +325,20 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
 }
 
 function syncDialogs(w) {
-  w.state.dialogs = [...w.dialogs.values()];
+  w.state.dialogs = [...w.dialogs.values()].map(entry => entry.dialog);
   w.state.waiting = w.dialogs.size > 0;
+}
+
+function dropDialog(w, id) {
+  const entry = w.dialogs.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  w.dialogs.delete(id);
+  syncDialogs(w);
+}
+
+function clearDialogs(w) {
+  for (const entry of w.dialogs.values()) clearTimeout(entry.timer);
+  w.dialogs.clear();
+  syncDialogs(w);
 }

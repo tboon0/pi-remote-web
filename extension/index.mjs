@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import WebSocket from 'ws';
+import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, isNonce, newNonce, proof, sameProof } from '../src/agent-auth.mjs';
 import { ATTACHED_ACTIONS, validateCommand } from '../src/commands.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { Ledger } from '../src/ledger.mjs';
-import { LIMITS, messageText } from '../src/util.mjs';
+import { LIMITS, OperationError, messageText } from '../src/util.mjs';
 
 const STATUS_KEY = 'pi-remote-web';
 const USAGE = 'Usage: /remote-web attach | detach | status';
@@ -50,7 +51,9 @@ export default function remoteWeb(pi) {
   }
 
   async function execute(current, command) {
-    if (attachment !== current || context.sessionManager.getSessionId() !== current.sessionId) throw new Error('Stale attachment');
+    if (attachment !== current || context.sessionManager.getSessionId() !== current.sessionId) {
+      throw new OperationError('Stale target', { code: 'stale' });
+    }
     if (command.action === 'abort') await context.abort();
     else if (command.action === 'rename') pi.setSessionName(command.name);
     else pi.sendUserMessage(command.text, { deliverAs: command.mode, expandPromptTemplates: false });
@@ -58,15 +61,24 @@ export default function remoteWeb(pi) {
 
   function connect(current) {
     if (attachment !== current) return;
+    // Whoever listens on the port must prove it knows the token before this side sends
+    // its own proof, the transcript or accepts a command.
+    const nonce = newNonce();
     const socket = new WebSocket(`ws://127.0.0.1:${current.port}/agent`, {
-      headers: { Authorization: `Bearer ${current.agentToken}` },
+      headers: { [NONCE_HEADER]: nonce },
       maxPayload: 65536, handshakeTimeout: 5000, perMessageDeflate: false,
     });
     current.socket = socket;
-    let alive = true;
+    let alive = true, challenge;
+    socket.on('upgrade', res => {
+      const offered = res.headers[CHALLENGE_HEADER];
+      if (isNonce(offered) && sameProof(res.headers[PROOF_HEADER], proof(current.agentToken, 'service', nonce))) challenge = offered;
+      else socket.terminate();
+    });
     socket.on('pong', () => { alive = true; });
     socket.on('open', () => {
-      if (attachment !== current) { socket.terminate(); return; }
+      if (attachment !== current || !challenge) { socket.terminate(); return; }
+      socket.send(JSON.stringify({ type: 'auth', proof: proof(current.agentToken, 'extension', challenge, nonce) }));
       current.delay = 1000;
       context.ui.setStatus(STATUS_KEY, 'Remote web attached');
       publish();
@@ -85,15 +97,13 @@ export default function remoteWeb(pi) {
       if (!command || !ATTACHED_ACTIONS.includes(command.action)) { socket.close(1008); return; }
       const reply = result => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'result', id: command.id, ...result })); };
       if (attachment !== current || command.sessionId !== current.sessionId || command.epoch !== current.epoch) {
-        reply({ ok: false, error: 'Stale target' });
+        reply({ ok: false, code: 'stale' });
         return;
       }
       // The ledger lives as long as the attachment, so a retry after a reconnect never runs twice.
       const result = await current.ledger.run(command.id, command, () => execute(current, command)).then(
         () => ({ ok: true }),
-        error => error?.message === 'Operation ID conflict' || /^Operation limit/.test(error?.message ?? '')
-          ? { ok: false, error: error.message }
-          : { ok: false, error: 'Pi rejected the command; check the terminal' },
+        error => ({ ok: false, code: error instanceof OperationError && error.code ? error.code : 'rejected' }),
       );
       reply(result);
       schedule();
