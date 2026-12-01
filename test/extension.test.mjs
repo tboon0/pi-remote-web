@@ -63,9 +63,10 @@ function fakeService(t, token) {
   const challenges = new WeakMap();
   server.on('headers', (headers, req) => {
     challenges.set(req, newNonce());
-    headers.push(`${PROOF_HEADER}: ${proof(token(), 'service', req.headers[NONCE_HEADER])}`, `${CHALLENGE_HEADER}: ${challenges.get(req)}`);
+    headers.push(`${PROOF_HEADER}: ${proof(token(), 'service', server.address().port, req.headers[NONCE_HEADER])}`,
+      `${CHALLENGE_HEADER}: ${challenges.get(req)}`);
   });
-  const expected = req => proof(token(), 'extension', challenges.get(req), req.headers[NONCE_HEADER]);
+  const expected = req => proof(token(), 'extension', server.address().port, challenges.get(req), req.headers[NONCE_HEADER]);
   t.after(() => new Promise(resolve => server.close(resolve)));
   return { server, expected };
 }

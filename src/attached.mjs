@@ -24,7 +24,7 @@ export function validateState(s) {
 // Terminal sessions that ran `/remote-web attach`. The extension connects out to this
 // hub over loopback, and each side proves it knows the agent token (see agent-auth.mjs).
 // The browser never sees that token.
-export function createAttachedHub({ agentToken, allowedHosts, commandTimeoutMs = 15000 }) {
+export function createAttachedHub({ agentToken, allowedHosts, port, commandTimeoutMs = 15000 }) {
   const sessions = new Map(), inflight = new Map();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 6 * 1024 * 1024, perMessageDeflate: false });
   const challenges = new WeakMap();
@@ -40,13 +40,13 @@ export function createAttachedHub({ agentToken, allowedHosts, commandTimeoutMs =
   }
 
   wss.on('headers', (headers, req) => {
-    headers.push(`${PROOF_HEADER}: ${proof(agentToken, 'service', req.headers[NONCE_HEADER])}`,
+    headers.push(`${PROOF_HEADER}: ${proof(agentToken, 'service', port(), req.headers[NONCE_HEADER])}`,
       `${CHALLENGE_HEADER}: ${challenges.get(req)}`);
   });
 
   wss.on('connection', (ws, req) => {
     let identity, authenticated = false, alive = true, frames = 0, window = Date.now();
-    const expected = proof(agentToken, 'extension', challenges.get(req), req.headers[NONCE_HEADER]);
+    const expected = proof(agentToken, 'extension', port(), challenges.get(req), req.headers[NONCE_HEADER]);
     const initial = setTimeout(() => { if (!identity) ws.terminate(); }, 10000);
     const heartbeat = setInterval(() => { if (!alive) return ws.terminate(); alive = false; ws.ping(); }, 30000);
     ws.on('error', () => {});

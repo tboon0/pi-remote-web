@@ -11,18 +11,22 @@ const PASSIVE_UI = ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_
 const MAX_DIALOGS = 16;
 const MAX_SCANS = 2; // Listing previous conversations reads every session file of a project.
 const unknown = message => new OperationError(message, { unknown: true });
-const tooLarge = () => new OperationError('Pi response too large', { code: 'tooLarge' });
+const tooLarge = () => new OperationError('Pi response too large; outcome unknown', { unknown: true, code: 'tooLarge' });
+// Pi writes `type` and `id` first in a UI request, then the method, so an oversized
+// dialog can still be identified and cancelled from its first bytes.
+const UI_REQUEST_START = /^\{"type":"extension_ui_request","id":"([^"\\]{1,200})","method":"([a-z_A-Z]+)"/;
 
 // A dialog the browser can show exactly as Pi sent it, or null. Nothing is shortened:
 // a shortened option or prefill would send Pi different text from what it asked about.
 function dialogFrom(record) {
   const { id, method } = record;
   const title = record.title ?? '', message = record.message ?? '', prefill = record.prefill ?? '';
+  const placeholder = record.placeholder ?? '';
   const options = method === 'select' ? record.options : [];
   if (!isText(id, 200) || !id || !isText(title, 2000) || !isText(message, LIMITS.messageText) ||
-      !isText(prefill, LIMITS.dialogValue) || !Array.isArray(options) || options.length > 100 ||
+      !isText(prefill, LIMITS.dialogValue) || !isText(placeholder, 2000) || !Array.isArray(options) || options.length > 100 ||
       (method === 'select' && !options.length) || !options.every(option => isText(option, 2000))) return null;
-  return { id, method, title, message, prefill, options: [...options] };
+  return { id, method, title, message, prefill, placeholder, options: [...options] };
 }
 
 // Sessions started from the browser. Each one is a Pi process in RPC mode, spawned with
@@ -64,7 +68,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     const child = spawn(process.execPath, args, { cwd: target.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     processes.add(child);
     const w = {
-      path, piSessionId: undefined, pending: new Map(), dialogs: new Map(), stopping: false,
+      path, piSessionId: undefined, identityUnknown: false, pending: new Map(), dialogs: new Map(), dialogWaiters: new Set(), stopping: false,
       state: { id, epoch: randomUUID(), kind: 'started', projectId: target.id, name: target.name, cwd: target.cwd,
         busy: false, waiting: false, status: 'starting', messages: [], live: '', dialogs: [] },
     };
@@ -85,7 +89,11 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       return new Promise((resolve, reject) => {
         if (ended || child.stdin.destroyed) throw new OperationError('Pi is not running');
         if (child.stdin.writableLength > 1024 * 1024) throw new OperationError('Pi is not reading input; try again later');
-        child.stdin.write(`${JSON.stringify(record)}\n`, error => error ? reject(unknown('Pi disconnected; outcome unknown')) : resolve());
+        const timer = setTimeout(() => reject(unknown('Pi timed out; outcome unknown')), timeoutMs);
+        child.stdin.write(`${JSON.stringify(record)}\n`, error => {
+          clearTimeout(timer);
+          if (error) reject(unknown('Pi disconnected; outcome unknown')); else resolve();
+        });
       });
     }
     w.request = record => new Promise((resolve, reject) => {
@@ -101,59 +109,68 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       w.state.messages = [...w.state.messages, { role: 'assistant', text }].slice(-LIMITS.messages);
     }
 
-    async function loadHistory() {
+    async function readHistory() {
       try {
         const history = await w.request({ type: 'get_messages' });
-        w.state.messages = (history?.messages ?? []).filter(m => ROLES.includes(m?.role)).slice(-LIMITS.messages)
+        return (history?.messages ?? []).filter(m => ROLES.includes(m?.role)).slice(-LIMITS.messages)
           .map(m => ({ role: m.role, text: messageText(m) }));
       } catch (error) {
         if (error?.code !== 'tooLarge') throw error;
-        w.state.messages = [];
-        note('[Earlier messages are too large to show here]');
+        return [{ role: 'assistant', text: '[Earlier messages are too large to show here]' }];
       }
     }
 
     // Reads which Pi session this process holds. An extension command run by a prompt
     // can switch the process to another session; then the old epoch is retired, so a
-    // request aimed at the old conversation cannot reach the new one.
+    // request aimed at the old conversation cannot reach the new one. Commands wait for
+    // a running check (see `command`), and the new epoch, history and name appear together.
     async function sync() {
       const state = await w.request({ type: 'get_state' });
       if (ended) throw unknown('Pi disconnected; outcome unknown');
-      const switched = w.piSessionId !== undefined && (state?.sessionId ?? null) !== w.piSessionId;
-      w.piSessionId = state?.sessionId ?? null;
+      const piSessionId = state?.sessionId ?? null;
+      const switched = w.piSessionId !== undefined && piSessionId !== w.piSessionId;
+      const messages = switched || w.piSessionId === undefined ? await readHistory() : w.state.messages;
+      w.piSessionId = piSessionId;
       w.path = state?.sessionFile ?? w.path;
-      if (switched) {
-        w.state.epoch = randomUUID();
-        clearDialogs(w);
-        await loadHistory();
-      }
+      if (switched) { w.state.epoch = randomUUID(); clearDialogs(w); }
+      w.state.messages = messages;
       w.state.name = String(state?.sessionName ?? target.name).slice(0, LIMITS.name);
+      w.identityUnknown = false;
     }
     w.resync = () => {
       if (w.syncing) { w.syncAgain = true; return; }
-      w.syncing = sync().catch(() => {}).finally(() => {
+      w.syncing = sync().catch(() => {
+        // Fail closed: until a later check succeeds, only stop and abort are accepted.
+        w.identityUnknown = true;
+      }).finally(() => {
         w.syncing = undefined;
         if (w.syncAgain && !ended) { w.syncAgain = false; w.resync(); }
       });
     };
 
+    // No browser form can show it faithfully. Cancel it visibly instead of hanging.
+    function cancel(id, status) {
+      w.state.status = `blocked: ${status}`;
+      if (isText(id, 200) && id) w.respond({ id, cancelled: true }).catch(() => {});
+    }
+
     function dialog(record) {
       const found = DIALOGS.includes(record.method) ? dialogFrom(record) : null;
       if (!found || w.dialogs.size >= MAX_DIALOGS) {
-        // No browser form can show it faithfully. Cancel it visibly instead of hanging.
-        w.state.status = found ? 'blocked: too many open dialogs; one was cancelled'
-          : DIALOGS.includes(record.method) ? 'blocked: a dialog was too large to show and was cancelled'
-            : 'blocked: unsupported dialog was cancelled';
-        if (isText(record.id, 200) && record.id) w.respond({ id: record.id, cancelled: true }).catch(() => {});
+        cancel(record.id, found ? 'too many open dialogs; one was cancelled'
+          : DIALOGS.includes(record.method) ? 'a dialog was too large to show and was cancelled'
+            : 'unsupported dialog was cancelled');
         return;
       }
       const entry = { dialog: found };
       if (Number.isFinite(record.timeout) && record.timeout >= 0) {
-        entry.timer = setTimeout(() => dropDialog(w, found.id), Math.min(record.timeout, 2147483647));
+        entry.timer = setTimeout(() => { entry.expired = true; dropDialog(w, found.id); }, Math.min(record.timeout, 2147483647));
         entry.timer.unref?.();
       }
       w.dialogs.set(found.id, entry);
       syncDialogs(w);
+      for (const resolve of w.dialogWaiters) resolve();
+      w.dialogWaiters.clear();
     }
 
     function receive(record) {
@@ -184,6 +201,11 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         if (!prefix.includes(`"id":"${requestId}"`)) continue;
         clearTimeout(pending.timer); w.pending.delete(requestId);
         pending.reject(tooLarge());
+        return;
+      }
+      const ui = UI_REQUEST_START.exec(prefix);
+      if (ui) {
+        if (!PASSIVE_UI.includes(ui[2])) cancel(ui[1], 'a dialog was too large to show and was cancelled');
         return;
       }
       note('[Some Pi output was too large to show here]');
@@ -226,8 +248,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       child.once('exit', () => clearTimeout(timer));
     };
 
-    return sync().then(async () => {
-      await loadHistory();
+    return sync().then(() => {
       w.state.status = 'ready';
       return { sessionId: id, epoch: w.state.epoch };
     }).catch(error => { w.stop(); throw error; });
@@ -280,16 +301,29 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     },
 
     async command(command) {
+      const safe = command.action === 'stop' || command.action === 'abort'; // They never reach the wrong conversation's history.
+      while (!safe && workers.get(command.sessionId)?.syncing) await workers.get(command.sessionId).syncing;
       const w = workers.get(command.sessionId);
       if (!w || w.stopping || w.state.epoch !== command.epoch) throw new OperationError('Stale target');
+      if (!safe && w.identityUnknown) throw new OperationError('Pi did not confirm which conversation is open; close it and resume');
       switch (command.action) {
         case 'prompt':
-          await w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode });
-          w.resync(); // A slash command can switch the session without an agent run.
+          // Pi acknowledges a slash command only once it finishes. A dialog opened meanwhile
+          // shows Pi has the prompt, so it counts as submitted and the user can answer it.
+          await new Promise((resolve, reject) => {
+            w.dialogWaiters.add(resolve);
+            w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode })
+              .then(resolve, reject)
+              .finally(() => { w.dialogWaiters.delete(resolve); w.resync(); }); // A slash command can switch the session.
+          });
           return {};
-        case 'abort':
-          await Promise.all([w.request({ type: 'clear_queue' }), w.request({ type: 'abort' })]);
-          return {};
+        case 'abort': {
+          const results = await Promise.allSettled([w.request({ type: 'clear_queue' }), w.request({ type: 'abort' })]);
+          const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
+          if (!failed.length) return {};
+          if (failed.length === results.length && failed.every(error => error instanceof OperationError && !error.unknown)) throw failed[0];
+          throw unknown('Stop may be only partly applied; outcome unknown');
+        }
         case 'stop':
           w.stop();
           return {};
@@ -298,7 +332,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
           w.state.name = command.name;
           return {};
         case 'answer': {
-          const dialog = w.dialogs.get(command.dialogId)?.dialog;
+          const entry = w.dialogs.get(command.dialogId), dialog = entry?.dialog;
           if (!dialog) throw new OperationError('Dialog already answered or closed');
           const response = { id: dialog.id };
           if (command.cancelled === true) response.cancelled = true;
@@ -306,9 +340,18 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
           else if (dialog.method !== 'confirm' && typeof command.value === 'string' &&
                    (dialog.method !== 'select' || dialog.options.includes(command.value))) response.value = command.value;
           else throw new OperationError('Invalid answer');
-          // Claim the dialog before writing, so a second browser cannot answer it too.
-          dropDialog(w, dialog.id);
-          await w.respond(response);
+          // Claim the dialog before writing, so a second browser cannot answer it too. If Pi
+          // surely never got the answer, the dialog comes back so the user can try again.
+          w.dialogs.delete(dialog.id); syncDialogs(w);
+          try {
+            await w.respond(response);
+          } catch (error) {
+            if (!error.unknown && !entry.expired && !w.stopping && !w.dialogs.has(dialog.id)) {
+              w.dialogs.set(dialog.id, entry); syncDialogs(w);
+            } else clearTimeout(entry.timer);
+            throw error;
+          }
+          clearTimeout(entry.timer);
           return {};
         }
         default:

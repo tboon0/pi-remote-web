@@ -9,6 +9,7 @@ import {
   DEFAULT_PORT, MIN_PASSWORD_LENGTH, configPath, createConfig, hashCredentials, loadConfig, localOrigin, saveConfig,
   validateRemoteOrigin,
 } from './config.mjs';
+import { listSessionsInChild } from './list-sessions.mjs';
 import { discoverPi } from './pi-install.mjs';
 import { discoverProjects } from './projects.mjs';
 import { createServer } from './server.mjs';
@@ -141,7 +142,7 @@ export async function start(config) {
   let app;
   const sessions = createSessions({
     projects, check, cliPath: config.pi.cliPath, maxProcesses: config.maxProcesses,
-    listSessions: (cwd, signal) => SessionManager.list(cwd, undefined, undefined, signal),
+    listSessions: (cwd, signal) => listSessionsInChild(config.pi.sdkPath, cwd, signal),
     isAttached: id => app?.isAttached(id) ?? false,
   });
   app = createServer(config, { sessions });

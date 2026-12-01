@@ -221,3 +221,65 @@ test('dialogs are shown unchanged or cancelled; an answer succeeds only once wri
     assert.equal(settled, true);
   } finally { f.sessions.close(); }
 });
+
+test('a prompt that opens a dialog counts as submitted, so the dialog can be answered', async () => {
+  const f = fixture({ noResponse: r => r.type === 'prompt' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    const prompt = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/deploy', mode: 'steer' });
+    await new Promise(resolve => setImmediate(resolve));
+    child.emitRecord({ type: 'extension_ui_request', id: 'ask', method: 'input', title: 'Version?', placeholder: 'like 1.2.3' });
+    await prompt;
+    assert.equal(f.sessions.snapshots()[0].dialogs[0].placeholder, 'like 1.2.3');
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'ask', value: '1.0.0' });
+    assert.deepEqual(f.records.find(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'ask', value: '1.0.0' });
+  } finally { f.sessions.close(); }
+});
+
+test('an answer Pi surely never got brings the dialog back', async () => {
+  const f = fixture();
+  try {
+    const target = await f.start(), child = f.children[0];
+    child.emitRecord({ type: 'extension_ui_request', id: 'ok?', method: 'confirm', title: 'Sure?' });
+    await new Promise(resolve => setImmediate(resolve));
+    Object.defineProperty(child.stdin, 'writableLength', { value: 2 * 1024 * 1024, configurable: true });
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'ok?', confirmed: true }),
+      error => !error.unknown && /not reading/.test(error.message));
+    assert.equal(f.sessions.snapshots()[0].dialogs[0].id, 'ok?');
+  } finally { f.sessions.close(); }
+});
+
+test('commands wait for a running identity check, and fail closed when it fails', async () => {
+  let holdState = false;
+  const f = fixture({ noResponse: r => r.type === 'get_state' && holdState });
+  try {
+    const target = await f.start(), child = f.children[0];
+    holdState = true;
+    child.emitRecord({ type: 'agent_settled' });
+    await new Promise(resolve => setImmediate(resolve));
+    const check = f.records.findLast(r => r.type === 'get_state');
+    let done = false;
+    const rename = f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'New' }).finally(() => { done = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(done, false, 'the rename waits for the check');
+    child.emitRecord({ type: 'response', id: check.id, success: false });
+    await assert.rejects(rename, /did not confirm/);
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'abort' }); // Stop and abort still work.
+  } finally { f.sessions.close(); }
+});
+
+test('a stop that is only partly applied is unknown; oversized dialogs are cancelled', async () => {
+  const f = fixture({ maxRecordBytes: 1000, noResponse: r => r.type === 'abort' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    const stop = f.sessions.command({ id: randomUUID(), ...target, action: 'abort' });
+    await new Promise(resolve => setImmediate(resolve));
+    // The queue was cleared, but Pi rejected the abort: neither "done" nor "rejected" is true.
+    child.emitRecord({ type: 'response', id: f.records.findLast(r => r.type === 'abort').id, success: false });
+    await assert.rejects(stop, error => error.unknown === true);
+    child.stdout.write(`{"type":"extension_ui_request","id":"big","method":"editor","prefill":"${'p'.repeat(2000)}"}\n`);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.records.findLast(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'big', cancelled: true });
+    assert.match(f.sessions.snapshots()[0].status, /too large/);
+  } finally { f.sessions.close(); }
+});

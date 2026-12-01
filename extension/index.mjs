@@ -72,13 +72,13 @@ export default function remoteWeb(pi) {
     let alive = true, challenge;
     socket.on('upgrade', res => {
       const offered = res.headers[CHALLENGE_HEADER];
-      if (isNonce(offered) && sameProof(res.headers[PROOF_HEADER], proof(current.agentToken, 'service', nonce))) challenge = offered;
+      if (isNonce(offered) && sameProof(res.headers[PROOF_HEADER], proof(current.agentToken, 'service', current.port, nonce))) challenge = offered;
       else socket.terminate();
     });
     socket.on('pong', () => { alive = true; });
     socket.on('open', () => {
       if (attachment !== current || !challenge) { socket.terminate(); return; }
-      socket.send(JSON.stringify({ type: 'auth', proof: proof(current.agentToken, 'extension', challenge, nonce) }));
+      socket.send(JSON.stringify({ type: 'auth', proof: proof(current.agentToken, 'extension', current.port, challenge, nonce) }));
       current.delay = 1000;
       context.ui.setStatus(STATUS_KEY, 'Remote web attached');
       publish();

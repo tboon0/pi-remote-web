@@ -49,9 +49,9 @@ All routes need an exact `Host`; requests that change state need the matching `O
 | `POST /api/sessions` | `{id, generation, projectId, archiveId?}`: start or resume |
 | `POST /api/command` | `{id, sessionId, epoch, action, ...}` with `action` one of prompt, abort, stop, rename, answer |
 
-Every `POST /api/sessions` and `/api/command` goes through one server ledger keyed by the request's UUID. An identical retry shares the first result; a changed payload with the same ID is refused; entries are never evicted, so the ledger refuses new requests when full (10,000) instead of forgetting old ones. The ledger keeps only a SHA-256 hash of each payload (keys sorted), never the prompt or answer text. `generation` changes on restart, and `epoch` changes on every attach or start, so requests aimed at an older target fail. A browser-started process also gets a new `epoch` when it switches to another Pi session (an extension command can do this); the service checks with `get_state` after each prompt and each `agent_settled`.
+Every `POST /api/sessions` and `/api/command` goes through one server ledger keyed by the request's UUID. An identical retry shares the first result; a changed payload with the same ID is refused; entries are never evicted, so the ledger refuses new requests when full (10,000) instead of forgetting old ones. The ledger keeps only a SHA-256 hash of each payload (keys sorted), never the prompt or answer text. `generation` changes on restart, and `epoch` changes on every attach or start, so requests aimed at an older target fail. A browser-started process also gets a new `epoch` when it switches to another Pi session (an extension command can do this). The service checks with `get_state` after each prompt and each `agent_settled`; commands other than stop and abort wait for a running check, and if a check fails they are refused until one succeeds. The new epoch, history and name appear together.
 
-Success means "submitted to Pi", not "finished". A timeout, disconnect or unreadable response is an unknown outcome. The browser then blocks every new change (prompts, stops, starts, answers, renames) until the user confirms they checked, and never retries. It sends one change at a time.
+Success means "submitted to Pi", not "finished". Pi acknowledges a slash command only when it finishes, so a prompt also counts as submitted as soon as Pi opens a dialog; the user can then answer it. A timeout, disconnect, unreadable response or a stop that only partly applied (queue cleared, abort refused) is an unknown outcome. A dialog answer that surely never reached Pi brings the dialog back. The browser then blocks every new change (prompts, stops, starts, answers, renames) until the user confirms they checked, and never retries. It sends one change at a time.
 
 Error messages reach the browser only when the code created them as safe (`OperationError`). Other errors become "Request failed", because system and SDK errors can hold paths or transcript text.
 
@@ -60,14 +60,16 @@ Error messages reach the browser only when the code created them as safe (`Opera
 The extension connects to `ws://127.0.0.1:<port>/agent` with no `Origin`. The token never crosses the wire; each side proves it knows it with HMAC-SHA256:
 
 1. The extension sends a random nonce in `X-Pi-Remote-Web-Nonce`.
-2. The service answers the upgrade with `X-Pi-Remote-Web-Proof: HMAC(token, service, nonce)` and a random `X-Pi-Remote-Web-Challenge`. The extension drops the connection unless the proof matches, so a process that takes the port while the service is down learns nothing and gets nothing.
-3. The extension's first frame is `{type: 'auth', proof: HMAC(token, extension, challenge, nonce)}`. The service reads nothing else before it.
+2. The service answers the upgrade with `X-Pi-Remote-Web-Proof: HMAC(token, service, port, nonce)` and a random `X-Pi-Remote-Web-Challenge`. The extension drops the connection unless the proof matches, so a process that takes the port while the service is down learns nothing and gets nothing.
+3. The extension's first frame is `{type: 'auth', proof: HMAC(token, extension, port, challenge, nonce)}`. The service reads nothing else before it.
+
+Both proofs name the port: the one the extension dialed and the one the service listens on. A process on an old port therefore cannot relay a handshake to the service on a new port. Proofs that are not exactly 43 base64url characters are refused before any comparison.
 
 Then the extension sends `{type: 'state', session: {id, epoch, name, cwd, busy, waiting, messages, live}}`; the server replaces its copy each time. A socket owns one session identity. The server forwards `{type: 'command', ...}` and waits for `{type: 'result', id, ok, code?}`, where `code` is one of `stale`, `conflict`, `limit` or `rejected`. The server maps each code to a fixed message, so text from the extension never reaches the browser. The extension keeps its own ledger per attachment, so a retry after a reconnect never runs twice.
 
 ## Limits
 
-100 messages of 8,000 characters per session, 16,000-character prompts, 64 KiB request bodies, 6 MiB agent frames, 100 agent frames per second, 32 agent sockets, 32 browser sign-ins, 15-second command timeout. RPC records over 8 MiB are dropped unread: a response is matched by the `id` Pi writes first and fails cleanly (oversized history loads as a note), and a dropped event leaves a note in the transcript. Listing previous conversations runs at most twice at once, 30 seconds each, and concurrent listings of one project share one scan. Sign-in: 10 attempts per minute and 2 in parallel, globally, because forwarded client addresses cannot be trusted.
+100 messages of 8,000 characters per session, 16,000-character prompts, 64 KiB request bodies, 6 MiB agent frames, 100 agent frames per second, 32 agent sockets, 32 browser sign-ins, 15-second command timeout. RPC records over 8 MiB are dropped unread. A response is matched by the `id` Pi writes first and becomes an unknown outcome (oversized history loads as a note instead); an oversized dialog is matched the same way and cancelled; any other dropped event leaves a note in the transcript. Listing previous conversations runs in a child process with a 256 MiB heap that returns only metadata of the newest 500 sessions, at most twice at once, 30 seconds each; concurrent listings of one project share one scan. Sign-in: 10 attempts per minute and 2 in parallel, globally, because forwarded client addresses cannot be trusted.
 
 ## Testing
 
@@ -76,4 +78,5 @@ Node's built-in test runner with a loopback server and a fake Pi: sign-in, origi
 ## Known limits
 
 - Cookies are scoped to hosts, not ports, so other web servers on `127.0.0.1` receive the local sign-in cookie. The remote origin has its own host and cookie.
+- After Pi switches a browser-started process to another session, the app still shows the project it was started in. Commands go to the right process with the new epoch; only the label can be wrong.
 - The project checks and Pi's own path lookups are separate steps. Someone else who can rename folders under the root could swap a folder or session file in between. The root must be writable only by the user.

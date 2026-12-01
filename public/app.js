@@ -7,6 +7,8 @@ let sessions = [];
 let service = { generation: null, projects: [] };
 let mutating = false; // One change at a time.
 let uncertain = ''; // A change that may have reached Pi. Blocks every new change until the user checks.
+let renameKey = ''; // The conversation the title field was filled for.
+const UNCERTAIN_SIGNED_OUT = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
 let archives = { projectId: '', list: [], state: 'idle' };
 let archiveLoad = 0;
 let resumeChoice = null;
@@ -120,10 +122,7 @@ function show(state) {
     $('manager-status').textContent = '';
     archives = { projectId: route.projectId, list: archives.projectId === route.projectId ? archives.list : [], state: 'idle' };
   }
-  if (route.view === 'settings') {
-    $('rename').value = target()?.name || '';
-    $('session-action-status').textContent = '';
-  }
+  if (route.view === 'settings') fillSettings();
   render();
   if (route.view === 'chat') fitDraft();
   if (route.view === 'project') void loadArchives();
@@ -203,7 +202,16 @@ function renderSessions(list, items) {
   })));
 }
 
+// The title field belongs to one conversation and epoch. When Pi switches the
+// conversation, a half-typed title must not rename the new one.
+function fillSettings() {
+  renameKey = key(target());
+  $('rename').value = target()?.name || '';
+  $('session-action-status').textContent = '';
+}
+
 function render() {
+  if (route.view === 'settings' && renameKey !== key(target())) fillSettings();
   const view = !ready ? '' : authenticated ? route.view : 'login';
   for (const [name, id] of Object.entries(views)) $(id).hidden = view !== name;
   const session = target();
@@ -335,7 +343,7 @@ function forgetSessions() {
   $('live').textContent = '';
   $('operation-status').textContent = '';
   $('resume-name').textContent = '';
-  if (uncertain) uncertain = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
+  if (uncertain) uncertain = UNCERTAIN_SIGNED_OUT;
   $('rename').value = '';
   $('session-action-status').textContent = '';
   $('manager-status').textContent = '';
@@ -353,6 +361,7 @@ function showOperation() {
 }
 
 function signedOut(message) {
+  generation++; // Results of requests sent before this must not show.
   authenticated = false;
   forgetSessions();
   if (message) error(message);
@@ -370,8 +379,11 @@ async function mutate(path, payload, label) {
     let response, data;
     try { ({ response, data } = await request(path, payload)); } catch { /* No readable answer. */ }
     if (!response || data?.unknown === true || response.status >= 500 || typeof data?.ok !== 'boolean') {
-      uncertain = `${label}: outcome unknown. Pi may have received it. Check the conversation or terminal before you change anything else. Nothing was retried.`;
-      return { unknown: true };
+      // After sign-out the lock stays, but the label may name a private conversation.
+      uncertain = version === generation
+        ? `${label}: outcome unknown. Pi may have received it. Check the conversation or terminal before you change anything else. Nothing was retried.`
+        : UNCERTAIN_SIGNED_OUT;
+      return version === generation ? { unknown: true } : { stale: true };
     }
     if (version !== generation) return { stale: true };
     if (response.status === 401) {
@@ -395,9 +407,8 @@ async function poll() {
     const { response, data } = await request('/api/state');
     if (version !== generation) return;
     if (response.status === 401) {
-      authenticated = false;
       ready = true;
-      forgetSessions();
+      signedOut();
       return;
     }
     if (!response.ok || !Array.isArray(data.sessions) || !Array.isArray(data.projects)) throw new Error('state');
@@ -490,6 +501,12 @@ $('uncertain-resolve').addEventListener('click', () => {
   uncertain = '';
   $('manager-status').textContent = '';
   $('session-action-status').textContent = '';
+  // A dialog that is still open may be answered again; the user has checked.
+  for (const form of $('dialogs').children) {
+    form.dataset.sent = '';
+    const status = form.querySelector('[role="status"]');
+    if (status) status.textContent = '';
+  }
   controls();
 });
 
@@ -588,7 +605,7 @@ function renderDialogs(session) {
       if (dialog.method === 'select') for (const value of dialog.options) {
         const option = element('option', '', value); option.value = value; input.append(option);
       }
-      else { input.value = dialog.prefill || ''; input.maxLength = 8000; input.rows = 3; }
+      else { input.value = dialog.prefill || ''; input.placeholder = dialog.placeholder || ''; input.maxLength = 8000; input.rows = 3; }
       form.append(input);
     }
     const actions = element('div', 'actions');

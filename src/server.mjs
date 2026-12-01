@@ -48,6 +48,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
     agentToken: config.agentToken, commandTimeoutMs,
     // The configured port, and the bound one when a test listens on port 0.
     allowedHosts: () => [config.port, server.address()?.port].filter(Boolean).map(port => new URL(localOrigin(port)).host),
+    port: () => server.address().port, // The port this service really listens on.
   });
   let loginWindow = 0, loginAttempts = 0, activeLogins = 0;
 

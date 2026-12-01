@@ -39,15 +39,15 @@ async function fixture(t, { config: extra, ...options } = {}) {
   const auth = (path, opts = {}) => request(path, { ...opts, headers: { Cookie: cookie, ...opts.headers } });
   // Connects like the extension: records whether the service proved the token, then
   // sends its own proof (made with `proveWith`) as the first frame unless `skipProof`.
-  const connect = (headers = {}, { proveWith = config.agentToken, skipProof = false } = {}) => {
+  const connect = (headers = {}, { proveWith = config.agentToken, provePort = port, skipProof = false, proofText } = {}) => {
     const nonce = newNonce();
     const ws = new WebSocket(`ws://127.0.0.1:${port}/agent`, { headers: { [NONCE_HEADER]: nonce, ...headers } });
     ws.once('upgrade', res => {
-      ws.serviceProven = sameProof(res.headers[PROOF_HEADER], proof(config.agentToken, 'service', nonce));
+      ws.serviceProven = sameProof(res.headers[PROOF_HEADER], proof(config.agentToken, 'service', port, nonce));
       ws.challenge = res.headers[CHALLENGE_HEADER];
     });
     ws.once('open', () => {
-      if (!skipProof) ws.send(JSON.stringify({ type: 'auth', proof: proof(proveWith, 'extension', ws.challenge, nonce) }));
+      if (!skipProof) ws.send(JSON.stringify({ type: 'auth', proof: proofText ?? proof(proveWith, 'extension', provePort, ws.challenge, nonce) }));
     });
     return ws;
   };
@@ -138,6 +138,15 @@ test('agent socket: mutual token proof, loopback Host, no Origin, no bearer toke
   good.close();
   const wrong = f.connect({}, { proveWith: 'not the token' });
   assert.equal((await once(wrong, 'close'))[0], 1008);
+  // A handshake relayed from another port does not verify: both proofs name the port.
+  const relayed = f.connect({}, { provePort: 1 });
+  assert.equal((await once(relayed, 'close'))[0], 1008);
+  // Malformed proofs, including non-ASCII ones of the right length, never crash the service.
+  for (const proofText of ['é'.repeat(43), 'x', 42]) {
+    const odd = f.connect({}, { proofText });
+    assert.equal((await once(odd, 'close'))[0], 1008);
+  }
+  assert.equal(sameProof('é'.repeat(43), proof('token', 'x')), false);
   const unproven = f.connect({}, { skipProof: true });
   await once(unproven, 'open');
   unproven.send(JSON.stringify({ type: 'state', session: { id: 's', epoch: randomUUID(), name: '', cwd: '/', busy: false, waiting: false, messages: [], live: '' } }));
