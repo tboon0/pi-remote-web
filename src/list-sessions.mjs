@@ -11,7 +11,7 @@ const MAX_OUTPUT = 4 * 1024 * 1024;
 export function listSessionsInChild(sdkPath, cwd, signal, { maxEntries = 500, heapMb = 256 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [`--max-old-space-size=${heapMb}`, HELPER, sdkPath, cwd, String(maxEntries)],
-      { stdio: ['ignore', 'pipe', 'ignore'] });
+      { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
     let output = '', bytes = 0, done = false;
     const finish = (error, value) => {
       if (done) return;

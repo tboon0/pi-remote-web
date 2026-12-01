@@ -102,3 +102,5 @@ pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; 
 #send { flex-shrink: 0; min-width: 5.5rem; }
 
 @media (min-width: 700px) { .view.scroll, .project-scroll, #chat-scroll { padding-left: 2rem; padding-right: 2rem; } }
+#dialogs h3, #dialogs p { white-space: pre-wrap; } /* Show dialog text with its line breaks. */
+#logout-retry { margin-top: .75rem; }

@@ -9,6 +9,20 @@ let mutating = false; // One change at a time.
 let uncertain = ''; // A change that may have reached Pi. Blocks every new change until the user checks.
 let renameKey = ''; // The conversation the title field was filled for.
 const UNCERTAIN_SIGNED_OUT = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
+// Survives a reload of this tab, so the lock does too. It is only a flag: no IDs or text.
+const PENDING_FLAG = 'pi-remote-web:change-pending';
+function tabFlag(name) {
+  return {
+    set() { try { sessionStorage.setItem(name, '1'); } catch { /* Storage may be off. */ } },
+    clear() { try { sessionStorage.removeItem(name); } catch { /* Storage may be off. */ } },
+    get() { try { return sessionStorage.getItem(name) === '1'; } catch { return false; } },
+  };
+}
+const pendingFlag = tabFlag(PENDING_FLAG);
+// Set while the server has not confirmed a sign-out. The page then shows nothing private,
+// even after a reload, until a retry is confirmed or the user signs in again.
+const logoutFlag = tabFlag('pi-remote-web:logout-unconfirmed');
+if (pendingFlag.get()) uncertain = 'A change sent before this page reloaded may have reached Pi. Check before you change anything else. Nothing was retried.';
 let archives = { projectId: '', list: [], state: 'idle' };
 let archiveLoad = 0;
 let resumeChoice = null;
@@ -31,9 +45,10 @@ function error(message = '') {
   $('error').hidden = !message;
 }
 
-async function request(path, body) {
+// Changes wait longer than reads: starting or resuming Pi can take most of a minute.
+async function request(path, body, timeoutMs = 25000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(path, {
       method: body === undefined ? 'GET' : 'POST',
@@ -143,6 +158,8 @@ function controls() {
   $('draft').disabled = !authenticated || !session || loggingOut;
   $('mode').disabled = !authenticated || !session || loggingOut;
   $('logout').disabled = loggingOut;
+  $('logout-retry').hidden = !logoutFlag.get();
+  $('logout-retry').disabled = loggingOut;
   const connection = !navigator.onLine ? 'Offline' : !authenticated ? 'Signed out' : fresh ? 'Connected' : 'Not updating';
   $('connection').textContent = connection;
   $('connection').classList.toggle('bad', connection !== 'Connected');
@@ -374,10 +391,11 @@ function signedOut(message) {
 async function mutate(path, payload, label) {
   const version = generation;
   mutating = true;
+  pendingFlag.set();
   controls();
   try {
     let response, data;
-    try { ({ response, data } = await request(path, payload)); } catch { /* No readable answer. */ }
+    try { ({ response, data } = await request(path, payload, 75000)); } catch { /* No readable answer. */ }
     if (!response || data?.unknown === true || response.status >= 500 || typeof data?.ok !== 'boolean') {
       // After sign-out the lock stays, but the label may name a private conversation.
       uncertain = version === generation
@@ -385,6 +403,7 @@ async function mutate(path, payload, label) {
         : UNCERTAIN_SIGNED_OUT;
       return version === generation ? { unknown: true } : { stale: true };
     }
+    pendingFlag.clear(); // A definite answer.
     if (version !== generation) return { stale: true };
     if (response.status === 401) {
       signedOut('Your sign-in expired. Sign in again.');
@@ -445,6 +464,7 @@ $('login-form').addEventListener('submit', async (event) => {
   try {
     const { response } = await request('/api/login', credentials);
     if (!response.ok) throw new Error('login');
+    logoutFlag.clear(); // Signing in revokes this browser's earlier sign-in on the server.
     paused = false;
     await poll();
   } catch {
@@ -482,6 +502,9 @@ async function submit(action) {
   if (result.stale) return;
   if (result.unknown) {
     operation = null; // The banner at the top explains it. The draft is kept.
+  } else if (result.ok && result.data.awaitingDialog) {
+    // Pi asked a question before confirming the prompt. The draft stays until it does.
+    operation = { label, message: 'Pi opened a question before confirming this prompt. Answer it below; your draft is kept.' };
   } else if (result.ok) {
     operation = { label, message: 'Submitted to Pi — not confirmation of delivery or completion. Check the transcript or terminal.' };
     if (action === 'prompt' && drafts.get(draftKey) === text) {
@@ -499,6 +522,7 @@ $('composer').addEventListener('submit', (event) => { event.preventDefault(); vo
 $('abort').addEventListener('click', () => { void submit('abort'); });
 $('uncertain-resolve').addEventListener('click', () => {
   uncertain = '';
+  pendingFlag.clear();
   $('manager-status').textContent = '';
   $('session-action-status').textContent = '';
   // A dialog that is still open may be answered again; the user has checked.
@@ -523,18 +547,29 @@ $('logout').addEventListener('click', async () => {
   go({ view: 'home' }, { replace: true });
   showOperation();
   error();
+  await confirmSignOut();
+});
+
+// Asks the server to end this browser's sign-in. A 401 means it already has.
+async function confirmSignOut() {
+  loggingOut = true;
+  logoutFlag.set();
   $('login-button').disabled = true;
+  controls();
   try {
     const { response } = await request('/api/logout', {});
-    if (!response.ok) throw new Error('logout');
+    if (!response.ok && response.status !== 401) throw new Error('logout');
+    logoutFlag.clear();
+    error();
   } catch {
-    error('Local display cleared, but server logout could not be confirmed. Close this page and retry logout when connected. Any pending command may still run.');
+    error('The page is cleared, but the server did not confirm sign-out, so this browser may still be signed in. Tap "Retry sign-out" when you are connected. Any pending command may still run.');
   } finally {
     loggingOut = false;
     $('login-button').disabled = false;
     controls();
   }
-});
+}
+$('logout-retry').addEventListener('click', () => void confirmSignOut());
 
 document.addEventListener('visibilitychange', () => {
   clearTimeout(pollTimer);
@@ -610,6 +645,8 @@ function renderDialogs(session) {
     }
     const actions = element('div', 'actions');
     const status = element('p'); status.setAttribute('role', 'status');
+    // A text field turns CRLF into LF. An untouched prefill goes back exactly as Pi sent it.
+    const original = (value) => (dialog.prefill && value === dialog.prefill.replace(/\r\n?/g, '\n') ? dialog.prefill : value);
     const send = async (answer) => {
       if (form.dataset.sent === 'true' || mutating || uncertain) return;
       form.dataset.sent = 'true';
@@ -623,7 +660,7 @@ function renderDialogs(session) {
     };
     for (const [label, answer] of dialog.method === 'confirm' ? [['Allow', { confirmed: true }], ['Deny', { confirmed: false }], ['Cancel', { cancelled: true }]] : [['Send answer', null], ['Cancel', { cancelled: true }]]) {
       const button = element('button', '', label); button.type = 'button';
-      button.addEventListener('click', () => void send(answer || { value: input.value })); actions.append(button);
+      button.addEventListener('click', () => void send(answer || { value: original(input.value) })); actions.append(button);
     }
     form.addEventListener('submit', (event) => event.preventDefault());
     form.append(actions, status); container.append(form);
@@ -653,4 +690,10 @@ $('close-session').addEventListener('click', () => void sessionAction('stop'));
 const initial = views[history.state?.view] ? history.state : { view: 'home', depth: 0 };
 history.replaceState(initial, '', location.pathname);
 show(initial);
-void poll();
+if (logoutFlag.get()) {
+  // Sign-out was not confirmed before this reload: show nothing private until it is.
+  paused = true;
+  ready = true;
+  render();
+  error('Sign-out was not confirmed. Tap "Retry sign-out", or sign in again.');
+} else void poll();

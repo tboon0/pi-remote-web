@@ -49,10 +49,10 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
   };
 
   // At most MAX_SCANS listings run at once, each with a time limit.
-  async function scan(cwd) {
+  async function scan(cwd, deadlineMs = 30000) {
     if (scans >= MAX_SCANS) throw new OperationError('Busy reading previous conversations; try again');
     scans++;
-    try { return await listSessions(cwd, AbortSignal.timeout(30000)); } finally { scans--; }
+    try { return await listSessions(cwd, AbortSignal.timeout(deadlineMs)); } finally { scans--; }
   }
 
   function launch(target, path) {
@@ -68,7 +68,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     const child = spawn(process.execPath, args, { cwd: target.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     processes.add(child);
     const w = {
-      path, piSessionId: undefined, identityUnknown: false, pending: new Map(), dialogs: new Map(), dialogWaiters: new Set(), stopping: false,
+      path, piSessionId: undefined, identityUnknown: true, pending: new Map(), dialogs: new Map(), dialogWaiters: new Set(), stopping: false,
       state: { id, epoch: randomUUID(), kind: 'started', projectId: target.id, name: target.name, cwd: target.cwd,
         busy: false, waiting: false, status: 'starting', messages: [], live: '', dialogs: [] },
     };
@@ -96,9 +96,11 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         });
       });
     }
-    w.request = record => new Promise((resolve, reject) => {
+    // `wait: Infinity` keeps the request open until Pi replies or exits.
+    w.request = (record, { wait = timeoutMs } = {}) => new Promise((resolve, reject) => {
       const requestId = randomUUID();
-      const timer = setTimeout(() => { w.pending.delete(requestId); reject(unknown('Pi timed out; outcome unknown')); }, timeoutMs);
+      const timer = wait === Infinity ? undefined
+        : setTimeout(() => { w.pending.delete(requestId); reject(unknown('Pi timed out; outcome unknown')); }, wait);
       w.pending.set(requestId, { resolve, reject, timer });
       write({ ...record, id: requestId }).catch(error => { clearTimeout(timer); w.pending.delete(requestId); reject(error); });
     });
@@ -124,12 +126,15 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     // can switch the process to another session; then the old epoch is retired, so a
     // request aimed at the old conversation cannot reach the new one. Commands wait for
     // a running check (see `command`), and the new epoch, history and name appear together.
-    async function sync() {
+    // `history` reloads the transcript even without a switch: a slash command can move
+    // to another branch of the same session.
+    async function sync({ history = false } = {}) {
       const state = await w.request({ type: 'get_state' });
       if (ended) throw unknown('Pi disconnected; outcome unknown');
-      const piSessionId = state?.sessionId ?? null;
+      if (!isText(state?.sessionId, 500) || !state.sessionId) throw new OperationError('Pi did not report its session');
+      const piSessionId = state.sessionId;
       const switched = w.piSessionId !== undefined && piSessionId !== w.piSessionId;
-      const messages = switched || w.piSessionId === undefined ? await readHistory() : w.state.messages;
+      const messages = history || switched || w.piSessionId === undefined ? await readHistory() : w.state.messages;
       w.piSessionId = piSessionId;
       w.path = state?.sessionFile ?? w.path;
       if (switched) { w.state.epoch = randomUUID(); clearDialogs(w); }
@@ -137,21 +142,29 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       w.state.name = String(state?.sessionName ?? target.name).slice(0, LIMITS.name);
       w.identityUnknown = false;
     }
-    w.resync = () => {
-      if (w.syncing) { w.syncAgain = true; return; }
-      w.syncing = sync().catch(() => {
-        // Fail closed: until a later check succeeds, only stop and abort are accepted.
+    w.resync = ({ history = false } = {}) => {
+      if (w.syncing) { w.syncAgain = { history: history || Boolean(w.syncAgain?.history) }; return; }
+      w.syncing = sync({ history }).catch(() => {
+        // Fail closed: until a later check succeeds, only stop, abort and answers are accepted.
         w.identityUnknown = true;
       }).finally(() => {
         w.syncing = undefined;
-        if (w.syncAgain && !ended) { w.syncAgain = false; w.resync(); }
+        const again = w.syncAgain;
+        w.syncAgain = undefined;
+        if (again && !ended) w.resync(again);
       });
     };
 
-    // No browser form can show it faithfully. Cancel it visibly instead of hanging.
+    // No browser form can show it faithfully. Cancel it visibly instead of hanging. If
+    // the cancellation cannot be written, say so: Pi may still be waiting for it.
     function cancel(id, status) {
       w.state.status = `blocked: ${status}`;
-      if (isText(id, 200) && id) w.respond({ id, cancelled: true }).catch(() => {});
+      if (!isText(id, 200) || !id) return;
+      w.respond({ id, cancelled: true }).catch(error => {
+        w.state.status = error?.unknown
+          ? 'blocked: Pi may still wait for a dialog that could not be shown; close this conversation if it stays stuck'
+          : 'blocked: Pi is waiting for a dialog that could not be shown or cancelled; close this conversation';
+      });
     }
 
     function dialog(record) {
@@ -162,15 +175,15 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
             : 'unsupported dialog was cancelled');
         return;
       }
-      const entry = { dialog: found };
+      // A dialog opened by a slash command outlives agent runs; one opened by a tool ends with its run.
+      const entry = { dialog: found, fromCommand: Boolean(w.prompting) };
       if (Number.isFinite(record.timeout) && record.timeout >= 0) {
         entry.timer = setTimeout(() => { entry.expired = true; dropDialog(w, found.id); }, Math.min(record.timeout, 2147483647));
         entry.timer.unref?.();
       }
       w.dialogs.set(found.id, entry);
       syncDialogs(w);
-      for (const resolve of w.dialogWaiters) resolve();
-      w.dialogWaiters.clear();
+      for (const notify of [...w.dialogWaiters]) notify();
     }
 
     function receive(record) {
@@ -185,7 +198,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       } else if (record.type === 'agent_start') {
         w.state.busy = true;
       } else if (record.type === 'agent_settled') {
-        w.state.busy = false; w.state.live = ''; clearDialogs(w); w.resync();
+        w.state.busy = false; w.state.live = ''; clearDialogs(w, entry => !entry.fromCommand); w.resync();
       } else if (record.type === 'message_update' && record.assistantMessageEvent?.type === 'text_delta') {
         w.state.live = (w.state.live + String(record.assistantMessageEvent.delta)).slice(-LIMITS.messageText);
       } else if (record.type === 'message_end' && ROLES.includes(record.message?.role)) {
@@ -275,7 +288,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
           const path = realpathSync(entry.path);
           let archiveId = [...archives].find(([, a]) => a.projectId === projectId && a.path === path)?.[0];
           if (!archiveId) {
-            if (archives.size >= 5000) break;
+            if (archives.size >= 5000) continue; // Keep listing the ones that already have IDs.
             archiveId = randomUUID();
             archives.set(archiveId, { projectId, path });
           }
@@ -291,7 +304,9 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       if (archiveId === undefined) return launch(target);
       const archive = archives.get(archiveId);
       if (!archive || archive.projectId !== projectId) throw new OperationError('Unknown previous conversation');
-      const listed = await scan(target.cwd); // A fresh listing, never a shared one: it decides what Pi opens.
+      // A fresh listing, never a shared one: it decides what Pi opens. With startup's two
+      // 15-second requests, a resume stays under the browser's 75-second wait.
+      const listed = await scan(target.cwd, 20000);
       const entry = listed.find(e => e?.path && realpathSync(e.path) === archive.path && e.cwd && realpathSync(e.cwd) === target.cwd);
       if (!entry) throw new OperationError('Previous conversation no longer exists');
       if (isAttached(entry.id) || [...workers.values()].some(w => w.piSessionId === entry.id)) {
@@ -300,23 +315,40 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
       return launch(target, archive.path);
     },
 
+    // Prompts and renames act on the conversation Pi holds now, so they wait for a running
+    // identity check and are refused while an earlier prompt is unconfirmed: a slash
+    // command can still switch the conversation until Pi replies to it. Stop, abort and
+    // dialog answers act only on this process or on one open dialog, so they never wait.
     async command(command) {
-      const safe = command.action === 'stop' || command.action === 'abort'; // They never reach the wrong conversation's history.
+      const safe = ['stop', 'abort', 'answer'].includes(command.action);
       while (!safe && workers.get(command.sessionId)?.syncing) await workers.get(command.sessionId).syncing;
       const w = workers.get(command.sessionId);
       if (!w || w.stopping || w.state.epoch !== command.epoch) throw new OperationError('Stale target');
-      if (!safe && w.identityUnknown) throw new OperationError('Pi did not confirm which conversation is open; close it and resume');
+      if (!safe && w.identityUnknown) {
+        throw new OperationError(w.state.status === 'starting' ? 'Conversation is still starting'
+          : 'Pi did not confirm which conversation is open; close it and resume');
+      }
+      if (!safe && w.prompting) throw new OperationError('Pi is still handling the previous prompt; try again shortly');
       switch (command.action) {
-        case 'prompt':
-          // Pi acknowledges a slash command only once it finishes. A dialog opened meanwhile
-          // shows Pi has the prompt, so it counts as submitted and the user can answer it.
-          await new Promise((resolve, reject) => {
-            w.dialogWaiters.add(resolve);
-            w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode })
-              .then(resolve, reject)
-              .finally(() => { w.dialogWaiters.delete(resolve); w.resync(); }); // A slash command can switch the session.
+        case 'prompt': {
+          // The reply is awaited without a deadline, so a late one is still matched. Then
+          // the identity is checked again, with the transcript after a slash command.
+          const reply = w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode }, { wait: Infinity });
+          w.prompting = reply.then(() => {}, () => {}).finally(() => {
+            w.prompting = undefined;
+            w.resync({ history: command.text.trimStart().startsWith('/') });
           });
-          return {};
+          // The browser gets an answer within the usual deadline. Pi confirms a slash command
+          // only once it finishes, so a dialog opened first is reported as such: the prompt
+          // is not confirmed yet, and the user can answer the dialog.
+          return await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => done(reject, unknown('Pi timed out; outcome unknown')), timeoutMs);
+            const onDialog = () => done(resolve, { awaitingDialog: true });
+            function done(settle, value) { clearTimeout(timer); w.dialogWaiters.delete(onDialog); settle(value); }
+            w.dialogWaiters.add(onDialog);
+            reply.then(() => done(resolve, {}), error => done(reject, error));
+          });
+        }
         case 'abort': {
           const results = await Promise.allSettled([w.request({ type: 'clear_queue' }), w.request({ type: 'abort' })]);
           const failed = results.filter(result => result.status === 'rejected').map(result => result.reason);
@@ -380,8 +412,11 @@ function dropDialog(w, id) {
   syncDialogs(w);
 }
 
-function clearDialogs(w) {
-  for (const entry of w.dialogs.values()) clearTimeout(entry.timer);
-  w.dialogs.clear();
+function clearDialogs(w, which = () => true) {
+  for (const [id, entry] of w.dialogs) {
+    if (!which(entry)) continue;
+    clearTimeout(entry.timer);
+    w.dialogs.delete(id);
+  }
   syncDialogs(w);
 }

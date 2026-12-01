@@ -39,6 +39,7 @@
           <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
           <button id="login-button" type="submit">Sign in</button>
         </form>
+        <button id="logout-retry" type="button" class="secondary wide" hidden>Retry sign-out</button>
       </div>
     </section>
 
@@ -52,7 +53,7 @@
         <p class="muted">Start a new conversation or resume a previous one. It keeps running while this browser is closed.</p>
         <ul id="project-list" class="card-list"></ul>
       </div>
-      <p class="muted footnote">Updates run only while this page is visible. Nothing is retried automatically. Reloading forgets pending outcomes; check the terminal before submitting again.</p>
+      <p class="muted footnote">Updates run only while this page is visible. Nothing is retried automatically. If an outcome is unknown, changes stay locked, also after a reload, until you confirm you checked.</p>
     </section>
 
     <section id="project-view" class="view" hidden aria-label="Project">

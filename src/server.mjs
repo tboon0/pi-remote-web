@@ -90,6 +90,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
       valid = await verifyCredentials(config.credentials, input?.username, input?.password);
     } finally { activeLogins--; }
     if (!valid) return fail(res, 401, 'Invalid credentials');
+    cookies.delete(cookieId(req)); // A new sign-in revokes the one this browser had.
     for (const [id, entry] of cookies) if (entry.expires <= Date.now()) cookies.delete(id);
     if (cookies.size >= 32) return fail(res, 429, 'Too many browser sessions');
     const id = randomBytes(32).toString('base64url');
@@ -170,7 +171,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
   });
   server.requestTimeout = 10000;
   server.headersTimeout = 10000;
-  server.timeout = 30000;
+  server.timeout = 90000; // Longer than the browser's 75-second wait for a start or command.
   server.keepAliveTimeout = 5000;
   server.on('upgrade', attached.upgrade);
 

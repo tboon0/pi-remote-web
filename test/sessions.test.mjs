@@ -19,7 +19,7 @@ function fixture(options = {}) {
       records.push(record);
       if (record.type !== 'extension_ui_response' && !options.noResponse?.(record)) {
         queueMicrotask(() => child.emitRecord({ type: 'response', id: record.id, success: true,
-          data: options.reply?.(record) ?? (record.type === 'get_state' ? { sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {}) }));
+          data: options.reply?.(record) ?? (record.type === 'get_state' ? { sessionId: 'pi-session', sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {}) }));
       }
       done();
     } });
@@ -229,7 +229,9 @@ test('a prompt that opens a dialog counts as submitted, so the dialog can be ans
     const prompt = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/deploy', mode: 'steer' });
     await new Promise(resolve => setImmediate(resolve));
     child.emitRecord({ type: 'extension_ui_request', id: 'ask', method: 'input', title: 'Version?', placeholder: 'like 1.2.3' });
-    await prompt;
+    assert.deepEqual(await prompt, { awaitingDialog: true }, 'a dialog does not confirm the prompt');
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: 'other', mode: 'steer' }),
+      /previous prompt/, 'a second prompt waits until Pi confirms the first');
     assert.equal(f.sessions.snapshots()[0].dialogs[0].placeholder, 'like 1.2.3');
     await f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'ask', value: '1.0.0' });
     assert.deepEqual(f.records.find(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'ask', value: '1.0.0' });
@@ -282,4 +284,40 @@ test('a stop that is only partly applied is unknown; oversized dialogs are cance
     assert.deepEqual(f.records.findLast(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'big', cancelled: true });
     assert.match(f.sessions.snapshots()[0].status, /too large/);
   } finally { f.sessions.close(); }
+});
+
+test('a late prompt reply is still matched, then identity and history are checked again', async () => {
+  const f = fixture({ timeoutMs: 50, noResponse: r => r.type === 'prompt' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    const prompt = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/tree', mode: 'steer' });
+    await assert.rejects(prompt, error => error.unknown === true);
+    await new Promise(resolve => setTimeout(resolve, 80)); // Past the request deadline.
+    const before = f.records.filter(r => r.type === 'get_messages').length;
+    child.emitRecord({ type: 'response', id: f.records.find(r => r.type === 'prompt').id, success: true });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(f.records.filter(r => r.type === 'get_messages').length, before + 1, 'a slash command reloads the transcript');
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'Now allowed' });
+  } finally { f.sessions.close(); }
+});
+
+test('a finished run closes tool dialogs but keeps a slash command dialog', async () => {
+  const f = fixture({ noResponse: r => r.type === 'prompt' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    child.emitRecord({ type: 'extension_ui_request', id: 'tool', method: 'confirm', title: 'Run tool?' });
+    await new Promise(resolve => setImmediate(resolve));
+    void f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/deploy', mode: 'steer' }).catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    child.emitRecord({ type: 'extension_ui_request', id: 'command', method: 'editor', title: 'Notes' });
+    child.emitRecord({ type: 'agent_settled' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions.snapshots()[0].dialogs.map(d => d.id), ['command']);
+  } finally { f.sessions.close(); }
+});
+
+test('a Pi that does not report its session is not started', async () => {
+  const f = fixture({ reply: r => r.type === 'get_state' ? { sessionName: 'No id' } : undefined });
+  await assert.rejects(f.start(), /did not report/);
+  f.sessions.close();
 });

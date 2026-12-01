@@ -51,7 +51,11 @@ export function createAttachedHub({ agentToken, allowedHosts, port, commandTimeo
     const heartbeat = setInterval(() => { if (!alive) return ws.terminate(); alive = false; ws.ping(); }, 30000);
     ws.on('error', () => {});
     ws.on('pong', () => { alive = true; });
+    // A frame that breaks validation closes only its own socket, never the service.
     ws.on('message', (data, binary) => {
+      try { receive(data, binary); } catch { ws.close(1008, 'Invalid message'); }
+    });
+    function receive(data, binary) {
       if (Date.now() - window >= 1000) { window = Date.now(); frames = 0; }
       if (binary || ++frames > 100) return ws.close(1008, 'Invalid frame');
       let message;
@@ -70,13 +74,13 @@ export function createAttachedHub({ agentToken, allowedHosts, port, commandTimeo
         clearTimeout(initial);
         sessions.set(state.id, { state, ws });
       } else if (message?.type === 'result' && identity && hasOnly(message, ['type', 'id', 'ok', 'code']) && isUuid(message.id) &&
-                 typeof message.ok === 'boolean' && (message.code === undefined || Object.hasOwn(RESULT_ERRORS, message.code))) {
+                 typeof message.ok === 'boolean' && (message.code === undefined || (typeof message.code === 'string' && Object.hasOwn(RESULT_ERRORS, message.code)))) {
         const operation = inflight.get(message.id);
         if (operation?.ws !== ws) return;
         if (message.ok) operation.settle(null, {});
         else operation.settle(new OperationError(RESULT_ERRORS[message.code ?? 'rejected']));
       } else ws.close(1008, 'Invalid message');
-    });
+    }
     ws.on('close', () => {
       clearTimeout(initial); clearInterval(heartbeat);
       if (identity && sessions.get(identity.id)?.ws === ws) sessions.delete(identity.id);

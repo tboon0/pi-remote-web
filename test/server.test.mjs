@@ -108,6 +108,10 @@ test('local and remote origins have separate cookies and cannot cross-authorize'
   assert.equal((await f.request('/api/state', { headers: { Host: '100.64.0.1:8787' } })).status, 403);
   assert.equal((await f.auth('/api/logout', { method: 'POST', data: {} })).status, 200);
   assert.equal((await f.request('/api/state', { headers: { ...headers, Cookie: cookie } })).status, 200);
+  // Signing in again from a browser revokes the sign-in it sent along.
+  const again = await f.request('/api/login', { method: 'POST', headers: { ...headers, Cookie: cookie }, data: { username: 'owner', password: PASSWORD } });
+  assert.equal(again.status, 200);
+  assert.equal((await f.request('/api/state', { headers: { ...headers, Cookie: cookie } })).status, 401);
 });
 
 test('sign-in attempts are bounded and cookies expire', async t => {
@@ -173,6 +177,13 @@ test('commands go to the owning agent once; retries share the result; stale targ
   assert.equal((await f.send(f.command(a.state, { epoch: randomUUID() }))).body.error, 'Stale target');
   assert.equal((await f.send(f.command(a.state, { sessionId: 'absent' }))).status, 409);
   assert.equal((await f.send(f.command(a.state, { action: 'stop', text: undefined }))).body.error, 'Not available for terminal sessions');
+  // A result code that is not a string closes only that socket; the service keeps running.
+  const odd = f.command(a.state), oddForwarded = once(a.ws, 'message');
+  const oddSent = f.send(odd);
+  await oddForwarded;
+  a.ws.send(JSON.stringify({ type: 'result', id: odd.id, ok: false, code: { toString: 1 } }));
+  assert.equal((await oddSent).body.unknown, true);
+  assert.equal((await f.auth('/api/state')).status, 200);
   // Text from the extension never reaches the browser: a free-text error closes the socket.
   const leak = f.command(b.state), forwarded = once(b.ws, 'message');
   const leaked = f.send(leak);
