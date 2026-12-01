@@ -21,7 +21,8 @@ function fixture(options = {}) {
         queueMicrotask(() => child.emitRecord({ type: 'response', id: record.id, success: true,
           data: options.reply?.(record) ?? (record.type === 'get_state' ? { sessionId: 'pi-session', sessionName: 'Saved name' } : record.type === 'get_messages' ? { messages: [] } : {}) }));
       }
-      done();
+      if (options.holdWrite?.(record)) child.releaseWrite = done; // Pi stops reading: later writes queue behind it.
+      else done();
     } });
     if (!options.delayExit) child.stdin.on('finish', () => child.emit('exit', 0));
     child.kill = () => child.emit('exit', 1);
@@ -301,6 +302,22 @@ test('a late prompt reply is still matched, then identity and history are checke
   } finally { f.sessions.close(); }
 });
 
+test('a prompt whose write stalls keeps prompts and renames waiting until Pi replies', async () => {
+  const f = fixture({ timeoutMs: 50, noResponse: r => r.type === 'prompt', holdWrite: r => r.type === 'prompt' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    const prompt = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/switch', mode: 'steer' });
+    await assert.rejects(prompt, error => error.unknown === true);
+    await new Promise(resolve => setTimeout(resolve, 80)); // Past the write deadline.
+    child.releaseWrite(); // Pi reads again and could answer a session check while the command runs.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'Too early' }), /previous prompt/);
+    child.emitRecord({ type: 'response', id: f.records.find(r => r.type === 'prompt').id, success: true });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await f.sessions.command({ id: randomUUID(), ...target, action: 'rename', name: 'Now allowed' });
+  } finally { f.sessions.close(); }
+});
+
 test('a finished run closes tool dialogs but keeps a slash command dialog', async () => {
   const f = fixture({ noResponse: r => r.type === 'prompt' });
   try {
@@ -313,6 +330,73 @@ test('a finished run closes tool dialogs but keeps a slash command dialog', asyn
     child.emitRecord({ type: 'agent_settled' });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.sessions.snapshots()[0].dialogs.map(d => d.id), ['command']);
+  } finally { f.sessions.close(); }
+});
+
+test('a dialog from a slash command that switched sessions appears under the new conversation', async () => {
+  let piSession = 'first', failState = false;
+  const f = fixture({ noResponse: r => r.type === 'prompt', reply: r => r.type === 'get_state'
+    ? (failState ? {} : { sessionId: piSession })
+    : r.type === 'get_messages' ? { messages: [{ role: 'user', content: piSession }] } : undefined });
+  try {
+    const target = await f.start(), child = f.children[0];
+    const prompt = f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/handoff', mode: 'steer' });
+    await new Promise(resolve => setImmediate(resolve));
+    piSession = 'second'; // Pi has switched, and the new session asks before the command replies.
+    child.emitRecord({ type: 'extension_ui_request', id: 'ask', method: 'confirm', title: 'Continue?' });
+    assert.deepEqual(await prompt, { awaitingDialog: true });
+    const [snapshot] = f.sessions.snapshots();
+    assert.notEqual(snapshot.epoch, target.epoch);
+    assert.deepEqual(snapshot.messages.map(m => m.text), ['second']);
+    assert.deepEqual(snapshot.dialogs.map(d => d.id), ['ask']);
+    await assert.rejects(f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'ask', confirmed: true }), /Stale/);
+    failState = true; // Without a confirmed identity, the question is cancelled, not shown.
+    child.emitRecord({ type: 'extension_ui_request', id: 'unsure', method: 'confirm', title: 'Again?' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(f.records.findLast(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'unsure', cancelled: true });
+    assert.deepEqual(f.sessions.snapshots()[0].dialogs.map(d => d.id), ['ask']);
+    assert.match(f.sessions.snapshots()[0].status, /did not confirm/);
+  } finally { f.sessions.close(); }
+});
+
+test('a dialog that arrives while a switch is being checked survives the switch', async () => {
+  let piSession = 'first';
+  const f = fixture({ noResponse: r => r.type === 'prompt' || (r.type === 'get_messages' && piSession === 'second'),
+    reply: r => r.type === 'get_state' ? { sessionId: piSession } : undefined });
+  try {
+    const target = await f.start(), child = f.children[0];
+    void f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/handoff', mode: 'steer' }).catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    piSession = 'second'; // The command switched sessions and replied; the check is loading the new history.
+    child.emitRecord({ type: 'response', id: f.records.find(r => r.type === 'prompt').id, success: true });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const history = f.records.findLast(r => r.type === 'get_messages');
+    child.emitRecord({ type: 'extension_ui_request', id: 'later', method: 'confirm', title: 'Allow?' });
+    child.emitRecord({ type: 'response', id: history.id, success: true, data: { messages: [] } });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const [snapshot] = f.sessions.snapshots();
+    assert.notEqual(snapshot.epoch, target.epoch);
+    assert.deepEqual(snapshot.dialogs.map(d => d.id), ['later']);
+    assert.equal(f.records.some(r => r.type === 'extension_ui_response'), false);
+  } finally { f.sessions.close(); }
+});
+
+test('a run that a slash command starts in another session is not added to the old conversation', async () => {
+  let piSession = 'first';
+  const f = fixture({ noResponse: r => r.type === 'prompt', reply: r => r.type === 'get_state' ? { sessionId: piSession }
+    : r.type === 'get_messages' ? { messages: [{ role: 'user', content: piSession }] } : undefined });
+  try {
+    const target = await f.start(), child = f.children[0];
+    void f.sessions.command({ id: randomUUID(), ...target, action: 'prompt', text: '/handoff', mode: 'steer' }).catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    piSession = 'second'; // The command switched and runs the new session before it replies.
+    child.emitRecord({ type: 'agent_start' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    child.emitRecord({ type: 'message_end', message: { role: 'assistant', content: 'reply in second' } });
+    await new Promise(resolve => setImmediate(resolve));
+    const [snapshot] = f.sessions.snapshots();
+    assert.notEqual(snapshot.epoch, target.epoch);
+    assert.deepEqual(snapshot.messages.map(m => m.text), ['second', 'reply in second']);
   } finally { f.sessions.close(); }
 });
 

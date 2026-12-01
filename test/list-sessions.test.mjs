@@ -43,3 +43,8 @@ test('listing uses the session folder the Pi CLI uses', async t => {
   t.after(() => { if (previous === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR; else process.env.PI_CODING_AGENT_SESSION_DIR = previous; });
   assert.equal((await listSessionsInChild(sdk, project))[0].name, '/custom/sessions');
 });
+
+test('a relative session folder yields paths inside the project folder', async t => {
+  const sdk = fakeSdk(t, `return [{ id: 'x', path: '.sessions/a.jsonl', cwd, name: 'n', modified: new Date(0) }];`);
+  assert.equal((await listSessionsInChild(sdk, project))[0].path, join(project, '.sessions/a.jsonl'));
+});

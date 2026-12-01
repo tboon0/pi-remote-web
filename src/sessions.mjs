@@ -96,13 +96,17 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         });
       });
     }
-    // `wait: Infinity` keeps the request open until Pi replies or exits.
+    // `wait: Infinity` keeps the request open until Pi replies or exits, even when the
+    // write stalls: Pi may still read it later, so only its reply or exit settles it.
     w.request = (record, { wait = timeoutMs } = {}) => new Promise((resolve, reject) => {
       const requestId = randomUUID();
       const timer = wait === Infinity ? undefined
         : setTimeout(() => { w.pending.delete(requestId); reject(unknown('Pi timed out; outcome unknown')); }, wait);
       w.pending.set(requestId, { resolve, reject, timer });
-      write({ ...record, id: requestId }).catch(error => { clearTimeout(timer); w.pending.delete(requestId); reject(error); });
+      write({ ...record, id: requestId }).catch(error => {
+        if (wait === Infinity && error.unknown) return;
+        clearTimeout(timer); w.pending.delete(requestId); reject(error);
+      });
     });
     w.respond = response => write({ type: 'extension_ui_response', ...response });
 
@@ -181,9 +185,29 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         entry.timer = setTimeout(() => { entry.expired = true; dropDialog(w, found.id); }, Math.min(record.timeout, 2147483647));
         entry.timer.unref?.();
       }
-      w.dialogs.set(found.id, entry);
-      syncDialogs(w);
-      for (const notify of [...w.dialogWaiters]) notify();
+      const publish = () => {
+        w.dialogs.set(found.id, entry);
+        syncDialogs(w);
+        for (const notify of [...w.dialogWaiters]) notify();
+      };
+      if (!entry.fromCommand && !w.syncing) { publish(); return; }
+      // A slash command can switch Pi to another session and then ask, and a running check
+      // may be about to retire this epoch with its dialogs. Check which session is open
+      // first, so the question appears with its own conversation and epoch.
+      void identityChecked().then(() => {
+        if (ended || entry.expired) return;
+        if (!w.identityUnknown) { publish(); return; }
+        clearTimeout(entry.timer);
+        cancel(found.id, 'Pi did not confirm which conversation asked; a dialog was cancelled');
+      });
+    }
+
+    // Resolves after an identity check that started after this call.
+    async function identityChecked() {
+      const running = w.syncing;
+      w.resync();
+      if (running) await running; // Its end starts the queued check.
+      await w.syncing;
     }
 
     function receive(record) {
@@ -197,6 +221,9 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         if (!PASSIVE_UI.includes(record.method)) dialog(record);
       } else if (record.type === 'agent_start') {
         w.state.busy = true;
+        // A slash command can switch sessions and run the new one before it replies. Check
+        // now, so that run's output is not added to the old conversation.
+        if (w.prompting) w.resync();
       } else if (record.type === 'agent_settled') {
         w.state.busy = false; w.state.live = ''; clearDialogs(w, entry => !entry.fromCommand); w.resync();
       } else if (record.type === 'message_update' && record.assistantMessageEvent?.type === 'text_delta') {

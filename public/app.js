@@ -11,18 +11,29 @@ let renameKey = ''; // The conversation the title field was filled for.
 const UNCERTAIN_SIGNED_OUT = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
 // Survives a reload of this tab, so the lock does too. It is only a flag: no IDs or text.
 const PENDING_FLAG = 'pi-remote-web:change-pending';
+// Also kept in memory, so the flag holds on this page even if the browser refuses storage.
 function tabFlag(name) {
+  let memory = false;
   return {
-    set() { try { sessionStorage.setItem(name, '1'); } catch { /* Storage may be off. */ } },
-    clear() { try { sessionStorage.removeItem(name); } catch { /* Storage may be off. */ } },
-    get() { try { return sessionStorage.getItem(name) === '1'; } catch { return false; } },
+    set() { memory = true; try { sessionStorage.setItem(name, '1'); } catch { /* Storage may be off. */ } },
+    clear() { memory = false; try { sessionStorage.removeItem(name); } catch { /* Storage may be off. */ } },
+    get() { if (memory) return true; try { return sessionStorage.getItem(name) === '1'; } catch { return false; } },
   };
 }
 const pendingFlag = tabFlag(PENDING_FLAG);
 // Set while the server has not confirmed a sign-out. The page then shows nothing private,
 // even after a reload, until a retry is confirmed or the user signs in again.
 const logoutFlag = tabFlag('pi-remote-web:logout-unconfirmed');
-if (pendingFlag.get()) uncertain = 'A change sent before this page reloaded may have reached Pi. Check before you change anything else. Nothing was retried.';
+// Without tab storage this page cannot tell what an earlier load left unconfirmed, so it
+// assumes both a change and a sign-out were.
+const storageWorks = (() => {
+  try { sessionStorage.setItem('pi-remote-web:probe', '1'); sessionStorage.removeItem('pi-remote-web:probe'); return true; } catch { return false; }
+})();
+if (!storageWorks) {
+  pendingFlag.set();
+  logoutFlag.set();
+  uncertain = 'This browser blocks tab storage, so the page cannot tell whether a change sent before it loaded reached Pi. Check before you change anything else. Nothing was retried.';
+} else if (pendingFlag.get()) uncertain = 'A change sent before this page reloaded may have reached Pi. Check before you change anything else. Nothing was retried.';
 let archives = { projectId: '', list: [], state: 'idle' };
 let archiveLoad = 0;
 let resumeChoice = null;
@@ -36,6 +47,7 @@ let pollTimer;
 let polling = false;
 let operation = null;
 let loggingOut = false;
+let signingIn = false; // Sign-in and sign-out never overlap, so the last one the user chose wins.
 let paused = false;
 const drafts = new Map();
 const views = { login: 'login-panel', home: 'home-view', project: 'project-view', chat: 'chat-view', settings: 'settings-view' };
@@ -157,9 +169,9 @@ function controls() {
   $('abort').disabled = locked || !session?.busy;
   $('draft').disabled = !authenticated || !session || loggingOut;
   $('mode').disabled = !authenticated || !session || loggingOut;
-  $('logout').disabled = loggingOut;
+  $('logout').disabled = loggingOut || signingIn;
   $('logout-retry').hidden = !logoutFlag.get();
-  $('logout-retry').disabled = loggingOut;
+  $('logout-retry').disabled = loggingOut || signingIn;
   const connection = !navigator.onLine ? 'Offline' : !authenticated ? 'Signed out' : fresh ? 'Connected' : 'Not updating';
   $('connection').textContent = connection;
   $('connection').classList.toggle('bad', connection !== 'Connected');
@@ -457,7 +469,10 @@ async function poll() {
 
 $('login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (signingIn || loggingOut) return;
+  signingIn = true;
   $('login-button').disabled = true;
+  controls();
   const credentials = { username: $('username').value, password: $('password').value };
   $('password').value = '';
   error();
@@ -470,7 +485,9 @@ $('login-form').addEventListener('submit', async (event) => {
   } catch {
     error('Sign-in failed or could not be confirmed. Check your connection and login details.');
   } finally {
+    signingIn = false;
     $('login-button').disabled = false;
+    controls();
   }
 });
 
@@ -552,6 +569,7 @@ $('logout').addEventListener('click', async () => {
 
 // Asks the server to end this browser's sign-in. A 401 means it already has.
 async function confirmSignOut() {
+  if (signingIn) return;
   loggingOut = true;
   logoutFlag.set();
   $('login-button').disabled = true;
@@ -695,5 +713,6 @@ if (logoutFlag.get()) {
   paused = true;
   ready = true;
   render();
-  error('Sign-out was not confirmed. Tap "Retry sign-out", or sign in again.');
+  error(storageWorks ? 'Sign-out was not confirmed. Tap "Retry sign-out", or sign in again.'
+    : 'This browser blocks tab storage, so the page cannot tell whether you signed out earlier. Sign in again, or tap "Retry sign-out".');
 } else void poll();
