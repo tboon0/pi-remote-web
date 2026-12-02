@@ -95,16 +95,49 @@ test('dialogs check options, the first answer wins and unknown UI requests are c
   } finally { f.sessions.close(); }
 });
 
-test('transcript keeps the last 100 messages and strips tool arguments', async () => {
+test('transcript keeps the last 100 messages and summarises tool arguments', async () => {
   const f = fixture();
   try {
     await f.start();
-    for (let i = 0; i < 105; i++) f.children[0].emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `m${i}` }, { type: 'toolCall', name: 'bash', arguments: { secret: 1 } }] } });
+    for (let i = 0; i < 105; i++) f.children[0].emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `m${i}` }, { type: 'toolCall', name: 'bash', arguments: { command: `echo ${i}\nls` } }] } });
     f.children[0].emitRecord({ type: 'message_end', message: { role: 'system', content: 'hidden' } });
     await new Promise(resolve => setImmediate(resolve));
     const { messages } = f.sessions.snapshots()[0];
     assert.equal(messages.length, 100);
-    assert.equal(messages.at(-1).text, 'm104\n[Tool: bash]');
+    assert.equal(messages.at(-1).text, 'm104\n[Tool: bash] echo 104 ls');
+  } finally { f.sessions.close(); }
+});
+
+test('empty replies are skipped, and a stopped or failed one shows a fixed note', async () => {
+  const history = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'only reasoning' }], stopReason: 'stop' },
+    { role: 'assistant', content: [{ type: 'text', text: 'hello' }], stopReason: 'stop' },
+  ];
+  const f = fixture({ reply: r => r.type === 'get_messages' ? { messages: history } : undefined });
+  try {
+    await f.start();
+    assert.deepEqual(f.sessions.snapshots()[0].messages, [{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'hello' }]);
+    const child = f.children[0];
+    child.emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }], stopReason: 'toolUse' } });
+    child.emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }], stopReason: 'aborted' } });
+    child.emitRecord({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'failed at /private/path' } });
+    child.emitRecord({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'partial' }], stopReason: 'aborted' } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions.snapshots()[0].messages.map(m => m.text), ['hi', 'hello', '[Stopped]', '[Pi reported an error]', 'partial']);
+  } finally { f.sessions.close(); }
+});
+
+test('history skips empty replies before keeping the last 100', async () => {
+  const history = [];
+  for (let i = 0; i < 100; i++) history.push({ role: 'user', content: `m${i}` }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }], stopReason: 'stop' });
+  const f = fixture({ reply: r => r.type === 'get_messages' ? { messages: history } : undefined });
+  try {
+    await f.start();
+    const { messages } = f.sessions.snapshots()[0];
+    assert.equal(messages.length, 100);
+    assert.equal(messages[0].text, 'm0');
+    assert.equal(messages.at(-1).text, 'm99');
   } finally { f.sessions.close(); }
 });
 
@@ -236,6 +269,30 @@ test('a prompt that opens a dialog counts as submitted, so the dialog can be ans
     assert.equal(f.sessions.snapshots()[0].dialogs[0].placeholder, 'like 1.2.3');
     await f.sessions.command({ id: randomUUID(), ...target, action: 'answer', dialogId: 'ask', value: '1.0.0' });
     assert.deepEqual(f.records.find(r => r.type === 'extension_ui_response'), { type: 'extension_ui_response', id: 'ask', value: '1.0.0' });
+  } finally { f.sessions.close(); }
+});
+
+test('the snapshot shows when Pi confirms or rejects a prompt that opened a dialog', async () => {
+  const f = fixture({ noResponse: r => r.type === 'prompt' });
+  try {
+    const target = await f.start(), child = f.children[0];
+    assert.equal(f.sessions.snapshots()[0].prompt, null);
+    const id = randomUUID();
+    const prompt = f.sessions.command({ id, ...target, action: 'prompt', text: '/dialogs', mode: 'steer' });
+    await new Promise(resolve => setImmediate(resolve));
+    child.emitRecord({ type: 'extension_ui_request', id: 'ask', method: 'confirm', title: 'Sure?' });
+    assert.deepEqual(await prompt, { awaitingDialog: true });
+    assert.deepEqual(f.sessions.snapshots()[0].prompt, { id, state: 'pending' });
+    child.emitRecord({ type: 'response', id: f.records.find(r => r.type === 'prompt').id, success: true });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(f.sessions.snapshots()[0].prompt, { id, state: 'accepted' });
+    const next = randomUUID();
+    const rejected = f.sessions.command({ id: next, ...target, action: 'prompt', text: '/broken', mode: 'steer' });
+    await new Promise(resolve => setImmediate(resolve));
+    child.emitRecord({ type: 'response', id: f.records.findLast(r => r.type === 'prompt').id, success: false, error: 'no' });
+    await assert.rejects(rejected, /rejected/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions.snapshots()[0].prompt, { id: next, state: 'rejected' });
   } finally { f.sessions.close(); }
 });
 
@@ -404,4 +461,36 @@ test('a Pi that does not report its session is not started', async () => {
   const f = fixture({ reply: r => r.type === 'get_state' ? { sessionName: 'No id' } : undefined });
   await assert.rejects(f.start(), /did not report/);
   f.sessions.close();
+});
+
+test('queued steering and follow-up messages are shown until Pi takes them', async () => {
+  const f = fixture();
+  try {
+    await f.start();
+    const child = f.children[0];
+    assert.deepEqual(f.sessions.snapshots()[0].queued, []);
+    assert.equal(f.sessions.snapshots()[0].queuedTotal, 0);
+    child.emitRecord({ type: 'queue_update', steering: ['change course', 7], followUp: ['then summarize'] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions.snapshots()[0].queued,
+      [{ mode: 'steer', text: 'change course' }, { mode: 'followUp', text: 'then summarize' }]);
+    assert.equal(f.sessions.snapshots()[0].queuedTotal, 2);
+    child.emitRecord({ type: 'queue_update', steering: Array(30).fill('x'.repeat(9000)), followUp: 'bad' });
+    await new Promise(resolve => setImmediate(resolve));
+    let { queued, queuedTotal } = f.sessions.snapshots()[0];
+    assert.equal(queued.length, 20);
+    assert.equal(queuedTotal, 30);
+    assert.equal(queued[0].text.length, 8000);
+    // Twenty steering messages fill the list: the follow-up is not shown, but the total counts it.
+    child.emitRecord({ type: 'queue_update', steering: Array(20).fill('steer'), followUp: ['later'] });
+    await new Promise(resolve => setImmediate(resolve));
+    ({ queued, queuedTotal } = f.sessions.snapshots()[0]);
+    assert.equal(queued.length, 20);
+    assert.ok(queued.every(item => item.mode === 'steer'));
+    assert.equal(queuedTotal, 21);
+    child.emitRecord({ type: 'queue_update', steering: [], followUp: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions.snapshots()[0].queued, []);
+    assert.equal(f.sessions.snapshots()[0].queuedTotal, 0);
+  } finally { f.sessions.close(); }
 });

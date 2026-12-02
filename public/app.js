@@ -8,9 +8,11 @@ let service = { generation: null, projects: [] };
 let mutating = false; // One change at a time.
 let uncertain = ''; // A change that may have reached Pi. Blocks every new change until the user checks.
 let renameKey = ''; // The conversation the title field was filled for.
+const SIGN_IN_ENDED = 'Your sign-in ended, for example because the service restarted or the 8-hour limit passed. Sign in again.';
 const UNCERTAIN_SIGNED_OUT = 'A change you sent earlier may have reached Pi. Check before you change anything else. Nothing was retried.';
 // Survives a reload of this tab, so the lock does too. It is only a flag: no IDs or text.
 const PENDING_FLAG = 'pi-remote-web:change-pending';
+const SENT_NOTICE_MS = 15000; // A run that starts and ends between polls is never seen busy.
 // Also kept in memory, so the flag holds on this page even if the browser refuses storage.
 function tabFlag(name) {
   let memory = false;
@@ -46,6 +48,7 @@ let generation = 0;
 let pollTimer;
 let polling = false;
 let operation = null;
+let awaitingPrompt = null; // A prompt Pi had not confirmed when it opened a dialog. Settled from polls.
 let loggingOut = false;
 let signingIn = false; // Sign-in and sign-out never overlap, so the last one the user chose wins.
 let paused = false;
@@ -115,11 +118,15 @@ function statusText(session) {
   return session.busy ? 'Working' : 'Idle';
 }
 
+// A new conversation is named after its folder until it gets a title of its own.
+function ownTitle(session) {
+  return session?.name && session.name !== folder(session.cwd) ? session.name : '';
+}
+
 function sessionTitle(session) {
   if (!session) return 'Conversation';
   const firstPrompt = session.messages?.find((message) => message.role === 'user')?.text.replace(/\s+/g, ' ').trim();
-  const directory = folder(session.cwd);
-  const title = session.name && session.name !== directory ? session.name : firstPrompt || session.name || 'Untitled session';
+  const title = ownTitle(session) || firstPrompt || session.name || 'Untitled session';
   return title.length > 90 ? `${title.slice(0, 87)}…` : title;
 }
 
@@ -143,6 +150,7 @@ function show(state) {
   route = views[state?.view] && state.view !== 'login' ? state : { view: 'home', depth: 0 };
   selected = route.view === 'chat' || route.view === 'settings' ? route.sessionId : '';
   if (previousKey !== key(target())) setDraft(drafts.get(key(target())) || '');
+  if (operation?.sent && operation.key !== key(target())) clearOperation(); // It was about the conversation left.
   if (route.view === 'chat') stickToBottom = true;
   if (route.view === 'project') {
     resumeChoice = null;
@@ -165,7 +173,10 @@ $('open-settings').addEventListener('click', () => go({ view: 'settings', sessio
 function controls() {
   const session = target();
   const locked = !authenticated || !fresh || !navigator.onLine || loggingOut || mutating || Boolean(uncertain);
-  $('send').disabled = locked || !session || !$('draft').value.trim();
+  // Until a poll shows Pi's reply to a prompt that opened a dialog, the kept draft must not be
+  // sent again: once Pi has replied, the server would take it as a new prompt.
+  const confirming = Boolean(session && awaitingPrompt?.sessionId === session.id);
+  $('send').disabled = locked || !session || confirming || !$('draft').value.trim();
   $('abort').disabled = locked || !session?.busy;
   $('draft').disabled = !authenticated || !session || loggingOut;
   $('mode').disabled = !authenticated || !session || loggingOut;
@@ -235,7 +246,7 @@ function renderSessions(list, items) {
 // conversation, a half-typed title must not rename the new one.
 function fillSettings() {
   renameKey = key(target());
-  $('rename').value = target()?.name || '';
+  $('rename').value = ownTitle(target());
   $('session-action-status').textContent = '';
 }
 
@@ -320,13 +331,15 @@ function renderChat(session) {
     const expanded = new Set([...messages.querySelectorAll('details[open]')].map((item) => item.dataset.content));
     messages.replaceChildren();
     for (const message of session?.messages || []) {
-      const isTool = message.role === 'toolResult' || /^\[Tool: [^\n]+\]$/.test(message.text);
+      // An assistant message made only of tool calls, one `[Tool: name] summary` line each.
+      const calls = message.role === 'assistant' ? message.text.split('\n').map((line) => /^\[Tool: ([^\]\n]+)\](?: (.+))?$/.exec(line)) : [];
+      const isTool = message.role === 'toolResult' || (calls.length > 0 && calls.every(Boolean));
       const article = element(isTool ? 'details' : 'article', isTool ? 'message tool-message' : `message ${message.role === 'user' ? 'user-message' : 'assistant-message'}`);
       if (isTool) {
         article.dataset.content = JSON.stringify([message.role, message.text]);
         article.open = expanded.has(article.dataset.content);
       }
-      const heading = element(isTool ? 'summary' : 'h3', '', isTool ? (message.role === 'toolResult' ? 'Tool result — tap to inspect' : message.text.slice(1, -1)) : message.role === 'user' ? 'You' : 'Pi');
+      const heading = element(isTool ? 'summary' : 'h3', '', isTool ? (message.role === 'toolResult' ? 'Tool result — tap to inspect' : calls.map((call) => call[2] ? `${call[1]}: ${call[2]}` : call[1]).join('\n')) : message.role === 'user' ? 'You' : 'Pi');
       article.append(heading, element('pre', '', message.text));
       messages.append(article);
     }
@@ -334,6 +347,7 @@ function renderChat(session) {
   }
   $('live').textContent = session?.live || '';
   $('live-panel').hidden = !session?.live;
+  renderQueued(session);
   const prompt = renderDialogs(session);
   if (prompt) {
     scroller.scrollTop = Math.max(0, prompt.offsetTop - 8);
@@ -341,6 +355,21 @@ function renderChat(session) {
     scroller.scrollTop = scroller.scrollHeight;
   }
   $('latest').hidden = nearBottom(scroller);
+}
+
+// Messages Pi holds until it can deliver them. Pi reports them only for conversations started here.
+function renderQueued(session) {
+  const container = $('queued');
+  const queued = session?.queued || [];
+  // The server shows only the first few; the total counts every message Pi holds.
+  const total = Number.isInteger(session?.queuedTotal) && session.queuedTotal >= queued.length ? session.queuedTotal : queued.length;
+  container.hidden = !total;
+  const signature = JSON.stringify([key(session), total, queued]);
+  if (container.dataset.signature === signature) return;
+  container.dataset.signature = signature;
+  const shown = total > queued.length ? ` (showing ${queued.length})` : '';
+  container.replaceChildren(element('h3', '', `${total} ${total === 1 ? 'message' : 'messages'} queued for Pi${shown}`),
+    ...queued.map((item) => element('pre', '', `${item.mode === 'followUp' ? 'Follow-up' : 'Steer'}: ${item.text}`)));
 }
 
 $('chat-scroll').addEventListener('scroll', () => {
@@ -365,7 +394,9 @@ function forgetSessions() {
   resumeChoice = null;
   awaitingSession = '';
   operation = null;
-  for (const id of ['dialogs', 'messages', 'session-list', 'project-list', 'project-live-list', 'archive-list']) {
+  if (awaitingPrompt) uncertain = UNCERTAIN_SIGNED_OUT; // Pi had not confirmed it; the saved flag stays set.
+  awaitingPrompt = null;
+  for (const id of ['dialogs', 'queued', 'messages', 'session-list', 'project-list', 'project-live-list', 'archive-list']) {
     $(id).replaceChildren();
     $(id).dataset.signature = '';
   }
@@ -385,8 +416,14 @@ function forgetSessions() {
 function showOperation() {
   $('operation').hidden = !operation;
   $('operation').classList.toggle('error', Boolean(operation?.failed));
-  $('operation-status').textContent = operation ? `${operation.label}: ${operation.message}` : '';
+  $('operation').classList.toggle('brief', Boolean(operation?.sent));
+  $('operation-status').textContent = !operation ? '' : operation.sent ? operation.message : `${operation.label}: ${operation.message}`;
   controls();
+}
+
+function clearOperation() {
+  operation = null;
+  showOperation();
 }
 
 function signedOut(message) {
@@ -415,10 +452,12 @@ async function mutate(path, payload, label) {
         : UNCERTAIN_SIGNED_OUT;
       return version === generation ? { unknown: true } : { stale: true };
     }
-    pendingFlag.clear(); // A definite answer.
+    // A definite answer. A lock set meanwhile, for example by a prompt settled from a poll, stays,
+    // and so does the flag of a prompt Pi has not confirmed yet.
+    if (!uncertain && !awaitingPrompt) pendingFlag.clear();
     if (version !== generation) return { stale: true };
     if (response.status === 401) {
-      signedOut('Your sign-in expired. Sign in again.');
+      signedOut(SIGN_IN_ENDED);
       return { stale: true };
     }
     if (response.ok && data.ok) return { ok: true, data };
@@ -434,12 +473,14 @@ async function poll() {
   if (document.hidden || !navigator.onLine || polling || loggingOut || paused) return;
   polling = true;
   const version = generation;
+  const shown = operation; // Only a state read after a change was accepted can tell whether its run ended.
+  const asked = awaitingPrompt; // Likewise, only a read begun after Pi opened its dialog can settle a prompt.
   try {
     const { response, data } = await request('/api/state');
     if (version !== generation) return;
     if (response.status === 401) {
       ready = true;
-      signedOut();
+      signedOut(authenticated ? SIGN_IN_ENDED : undefined); // Only when this page was signed in.
       return;
     }
     if (!response.ok || !Array.isArray(data.sessions) || !Array.isArray(data.projects)) throw new Error('state');
@@ -449,9 +490,16 @@ async function poll() {
     fresh = true;
     service = { generation: data.generation, projects: data.projects };
     sessions = data.sessions;
+    if (awaitingPrompt === asked) settlePrompt();
     const activeKeys = new Set(sessions.map(key));
     for (const draftKey of drafts.keys()) if (!activeKeys.has(draftKey)) drafts.delete(draftKey);
     if (previousKey !== key(target())) setDraft(drafts.get(key(target())) || '');
+    if (operation?.sent && operation === shown) {
+      // A sent notice goes once the run after it ends, its conversation is gone or it expires.
+      const session = sessions.find((item) => key(item) === operation.key);
+      if (session?.busy) operation.sawBusy = true;
+      if (!session || (operation.sawBusy && !session.busy) || Date.now() - operation.sentAt > SENT_NOTICE_MS) clearOperation();
+    }
     ready = true;
     render();
     if (route.view === 'project' && archives.state === 'idle') void loadArchives();
@@ -477,13 +525,21 @@ $('login-form').addEventListener('submit', async (event) => {
   $('password').value = '';
   error();
   try {
-    const { response } = await request('/api/login', credentials);
-    if (!response.ok) throw new Error('login');
+    const { response, data } = await request('/api/login', credentials);
+    if (!response.ok) {
+      // Fixed text per known case; server text is never shown.
+      if (response.status === 401) error('Wrong username or password.');
+      else if (response.status === 429 && data?.error === 'Too many browser sessions') {
+        error('Too many browsers are signed in. Sign out on another device and try again.');
+      } else if (response.status === 429) error('Too many sign-in attempts. Wait a minute and try again.');
+      else error('Sign-in failed. Try again.');
+      return;
+    }
     logoutFlag.clear(); // Signing in revokes this browser's earlier sign-in on the server.
     paused = false;
     await poll();
   } catch {
-    error('Sign-in failed or could not be confirmed. Check your connection and login details.');
+    error('Could not reach the service. Check your connection and try again.');
   } finally {
     signingIn = false;
     $('login-button').disabled = false;
@@ -492,6 +548,7 @@ $('login-form').addEventListener('submit', async (event) => {
 });
 
 $('draft').addEventListener('input', () => {
+  if (operation?.sent || operation?.failed) clearOperation(); // A new draft replaces the last outcome.
   saveDraft();
   fitDraft();
   controls();
@@ -509,29 +566,74 @@ async function submit(action) {
   const session = target();
   const text = $('draft').value;
   const draftKey = key(session);
-  const label = `${action === 'prompt' ? 'Prompt' : 'Stop'} to ${sessionTitle(session)}`;
+  const time = new Date().toLocaleTimeString();
+  const label = `${action === 'prompt' ? 'Prompt' : 'Stop'} to ${sessionTitle(session)}, sent ${time}`;
   operation = { label, message: 'Submitting… Do not repeat this command.' };
   showOperation();
-  const result = await mutate('/api/command', {
+  const payload = {
     id: crypto.randomUUID(), sessionId: session.id, epoch: session.epoch,
     action, ...(action === 'prompt' ? { text, mode: $('mode').value } : {}),
-  }, label);
+  };
+  const result = await mutate('/api/command', payload, label);
   if (result.stale) return;
   if (result.unknown) {
     operation = null; // The banner at the top explains it. The draft is kept.
   } else if (result.ok && result.data.awaitingDialog) {
     // Pi asked a question before confirming the prompt. The draft stays until it does.
-    operation = { label, message: 'Pi opened a question before confirming this prompt. Answer it below; your draft is kept.' };
+    // Until Pi confirms it, a reload or sign-out must not forget it: keep the saved flag set.
+    // `before` is the prompt this page last saw, so a read that still shows it is not an answer.
+    awaitingPrompt = { id: payload.id, sessionId: session.id, draftKey, text, label, time, before: session.prompt?.id ?? null };
+    pendingFlag.set();
+    operation = { label, message: 'Pi opened a question before confirming this prompt. Answer it above, in the conversation. Your draft is kept, and Send unlocks once Pi confirms or rejects this prompt.' };
   } else if (result.ok) {
-    operation = { label, message: 'Submitted to Pi — not confirmation of delivery or completion. Check the transcript or terminal.' };
-    if (action === 'prompt' && drafts.get(draftKey) === text) {
-      drafts.delete(draftKey);
-      if (key(target()) === draftKey && $('draft').value === text) setDraft('');
-    }
-    stickToBottom = true;
+    // Stop was only enabled while Pi was busy, so the next idle state clears its notice.
+    submitted({ label, draftKey, text, time, action, sawBusy: action === 'abort' });
   } else {
     operation = { label, failed: true, message: `Rejected: ${result.error} Your draft is kept; nothing was retried.` };
   }
+  showOperation();
+}
+
+// Shows a brief "sent" notice (not proof the work finished) that clears once the run after it
+// ends or after SENT_NOTICE_MS. Clears the sent draft only if it is still exactly what was sent, so later edits stay.
+function submitted({ label, draftKey, text, time, action, sawBusy }) {
+  operation = { label, sent: true, key: draftKey, sawBusy, sentAt: Date.now(),
+    message: action === 'prompt' ? `Sent to Pi at ${time}. Watch the transcript for the result.` : `Stop sent to Pi at ${time}. Watch the transcript.` };
+  if (action === 'prompt' && drafts.get(draftKey) === text) {
+    drafts.delete(draftKey);
+    if (key(target()) === draftKey && $('draft').value === text) setDraft('');
+  }
+  stickToBottom = true;
+}
+
+// Reports what Pi did with a prompt that opened a dialog first, once a poll shows it.
+// Runs before drafts of retired epochs are dropped, so a kept draft can move with a switch.
+function settlePrompt() {
+  if (!awaitingPrompt) return;
+  const { id, sessionId, draftKey, text, label, time } = awaitingPrompt;
+  const session = sessions.find((item) => item.id === sessionId);
+  const outcome = session?.prompt?.id === id ? session.prompt.state : '';
+  const moved = Boolean(session) && key(session) !== draftKey;
+  // Still the prompt shown before this one was sent: Pi's reply is not known yet.
+  if (session && !moved && (session.prompt?.id ?? null) === awaitingPrompt.before) return;
+  if (outcome === 'pending' && !moved) return;
+  awaitingPrompt = null;
+  const kept = 'Your draft is kept; nothing was retried.';
+  if (outcome === 'accepted') submitted({ label, draftKey, text, time, action: 'prompt', sawBusy: false });
+  else if (outcome === 'unknown' || !session) {
+    // Pi's reply was unreadable, or Pi exited or was stopped before replying: Pi may have run
+    // it. Lock like any unknown outcome, also after a reload. The banner at the top explains it.
+    uncertain = `${label}: outcome unknown. Pi may have received it. Check the conversation or terminal before you change anything else. Nothing was retried.`;
+    pendingFlag.set();
+    operation = null;
+  } else {
+    operation = { label, failed: true, message: outcome === 'rejected' ? `Rejected: Pi rejected this prompt. ${kept}`
+      : moved ? `Pi switched to another conversation before confirming this prompt. Check the transcript. ${kept}`
+        : `Pi's reply to this prompt was not seen. Check the transcript. ${kept}` };
+  }
+  if (!uncertain) pendingFlag.clear(); // Pi's reply was seen.
+  // Pi switched conversations: keep what is left of the draft, but never send it by itself.
+  if (moved && drafts.has(draftKey) && !drafts.has(key(session))) drafts.set(key(session), drafts.get(draftKey));
   showOperation();
 }
 
@@ -539,7 +641,7 @@ $('composer').addEventListener('submit', (event) => { event.preventDefault(); vo
 $('abort').addEventListener('click', () => { void submit('abort'); });
 $('uncertain-resolve').addEventListener('click', () => {
   uncertain = '';
-  pendingFlag.clear();
+  if (!awaitingPrompt) pendingFlag.clear(); // A prompt Pi has not confirmed still counts after a reload.
   $('manager-status').textContent = '';
   $('session-action-status').textContent = '';
   // A dialog that is still open may be answered again; the user has checked.
@@ -677,7 +779,7 @@ function renderDialogs(session) {
       controls();
     };
     for (const [label, answer] of dialog.method === 'confirm' ? [['Allow', { confirmed: true }], ['Deny', { confirmed: false }], ['Cancel', { cancelled: true }]] : [['Send answer', null], ['Cancel', { cancelled: true }]]) {
-      const button = element('button', '', label); button.type = 'button';
+      const button = element('button', ['Deny', 'Cancel'].includes(label) ? 'secondary' : '', label); button.type = 'button';
       button.addEventListener('click', () => void send(answer || { value: original(input.value) })); actions.append(button);
     }
     form.addEventListener('submit', (event) => event.preventDefault());
@@ -701,6 +803,7 @@ async function sessionAction(action) {
   if (result.ok && action === 'stop') go({ view: 'home' }, { replace: true });
   void poll();
 }
+$('rename').addEventListener('focus', () => $('rename').select());
 $('rename-form').addEventListener('submit', (event) => { event.preventDefault(); void sessionAction('rename'); });
 $('close-session').addEventListener('click', () => void sessionAction('stop'));
 

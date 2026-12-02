@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { WebSocket } from 'ws';
@@ -8,7 +9,7 @@ import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, newNonce, proof, sameProo
 import { createServer } from '../src/server.mjs';
 import { validateState } from '../src/attached.mjs';
 import { OperationError } from '../src/util.mjs';
-import { PASSWORD, testConfig } from './helpers.mjs';
+import { PASSWORD, pause, testConfig, until } from './helpers.mjs';
 
 async function fixture(t, { config: extra, ...options } = {}) {
   const config = testConfig(extra);
@@ -17,8 +18,8 @@ async function fixture(t, { config: extra, ...options } = {}) {
   await once(app.server, 'listening');
   t.after(() => app.close());
   const port = app.server.address().port;
-  const request = (path, { method = 'GET', data, headers = {} } = {}) => new Promise((resolve, reject) => {
-    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers: {
+  const request = (path, { method = 'GET', data, headers = {}, agent } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path, method, agent, headers: {
       Host: '127.0.0.1:8787',
       ...(method === 'POST' ? { Origin: 'http://127.0.0.1:8787', 'Content-Type': 'application/json' } : {}),
       ...headers,
@@ -64,7 +65,7 @@ async function fixture(t, { config: extra, ...options } = {}) {
   }
   const command = (state, extra = {}) => ({ id: randomUUID(), sessionId: state.id, epoch: state.epoch, action: 'prompt', text: 'hello', ...extra });
   const send = data => auth('/api/command', { method: 'POST', data });
-  return { config, request, auth, connect, agent, command, send, login };
+  return { app, port, cookie, config, request, auth, connect, agent, command, send, login };
 }
 
 test('sign-in, exact Host and Origin, logout, security headers and body limits', async t => {
@@ -274,4 +275,51 @@ test('session start and archives use opaque IDs, dedupe and sanitize errors', as
     assert.equal(result.body.unknown, unknown);
     assert.ok(!JSON.stringify(result.body).includes('/private/secret'));
   }
+});
+
+test('close finishes with busy keep-alive clients and serves nothing new while stopping', async t => {
+  const f = await fixture(t);
+  const keepAlive = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => keepAlive.destroy());
+  // Polls like an open phone page behind a proxy that reuses one connection.
+  let polling = true, closeStarted = false;
+  const polls = [];
+  const poller = (async () => {
+    while (polling) {
+      const result = await f.auth('/api/state', { agent: keepAlive }).catch(() => ({ status: 'error' }));
+      polls.push({ status: result.status, afterClose: closeStarted });
+      await pause(200);
+    }
+  })();
+  await until(() => polls.filter(p => p.status === 200).length >= 2);
+  // Raw connections caught mid-request when close starts: a sign-in whose body is still
+  // arriving, and a request whose headers are not finished.
+  const raw = first => {
+    const socket = net.connect(f.port, '127.0.0.1');
+    let text = '';
+    socket.on('data', chunk => { text += chunk; });
+    socket.write(first);
+    return { socket, response: once(socket, 'close').then(() => text) };
+  };
+  const credentials = JSON.stringify({ username: 'owner', password: PASSWORD });
+  const signIn = raw(`POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n` +
+    `Content-Type: application/json\r\nContent-Length: ${credentials.length}\r\n\r\n${credentials.slice(0, 5)}`);
+  const state = raw('GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n');
+  await pause(50);
+  closeStarted = true;
+  const closed = f.app.close().then(() => 'closed');
+  await pause(20);
+  signIn.socket.write(credentials.slice(5));
+  state.socket.write(`Cookie: ${f.cookie}\r\n\r\n`);
+  for (const response of [await signIn.response, await state.response]) {
+    assert.match(response, /^HTTP\/1\.1 503 /);
+    assert.match(response, /\r\nConnection: close\r\n/i);
+    assert.doesNotMatch(response, /Set-Cookie/i);
+  }
+  assert.equal(await Promise.race([closed, pause(3000).then(() => 'still open')]), 'closed');
+  await pause(300);
+  polling = false;
+  await poller;
+  assert.ok(polls.some(p => p.afterClose), 'the client kept polling while the service stopped');
+  assert.ok(polls.every(p => !p.afterClose || p.status !== 200), 'no poll was served normally after close started');
 });

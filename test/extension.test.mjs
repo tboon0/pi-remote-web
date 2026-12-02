@@ -11,7 +11,7 @@ import remoteWeb from '../extension/index.mjs';
 import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, newNonce, proof } from '../src/agent-auth.mjs';
 import { createConfig } from '../src/config.mjs';
 import { createServer } from '../src/server.mjs';
-import { messageText } from '../src/util.mjs';
+import { messageText, transcript } from '../src/util.mjs';
 import { PASSWORD, pause, until } from './helpers.mjs';
 
 const pi = { cliPath: '/pi/dist/cli.js', sdkPath: '/pi/dist/index.js' };
@@ -37,7 +37,11 @@ function fakePi(sessionId = 'session-one') {
     cwd: '/tmp/project', isIdle: () => true, abort: async () => { counters.aborts++; },
     sessionManager: {
       getSessionId: () => sessionId, getSessionName: () => 'Test session',
-      getBranch: () => [{ type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: 'tool output' }] } }],
+      getBranch: () => [
+        { type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: 'tool output' }] } },
+        { type: 'message', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hidden' }], stopReason: 'toolUse' } },
+        { type: 'message', message: { role: 'assistant', content: [], stopReason: 'aborted' } },
+      ],
     },
     ui: { setStatus() {}, notify() {} },
   };
@@ -51,10 +55,49 @@ function fakePi(sessionId = 'session-one') {
   return { events, run: args => commands.get('remote-web')(args, ctx), sent, counters, ctx };
 }
 
-test('text projection drops reasoning, image data and tool arguments', () => {
+test('text projection drops reasoning and image data and keeps one line per tool call', () => {
   assert.equal(messageText({ content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'visible' },
-    { type: 'image', data: 'secret' }, { type: 'toolCall', name: 'read', arguments: { secret: true } }] }), 'visible\n[Image omitted]\n[Tool: read]');
+    { type: 'image', data: 'secret' }, { type: 'toolCall', name: 'read', arguments: { path: 'src/a.js', offset: 3 } }] }), 'visible\n[Image omitted]\n[Tool: read] src/a.js');
   assert.equal(messageText({ content: 'x'.repeat(9000) }).length, 8000);
+});
+
+test('transcript skips empty replies and notes stopped or failed ones without Pi\'s error text', () => {
+  const thinking = [{ type: 'thinking', thinking: 'hidden' }];
+  assert.deepEqual(transcript([
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: thinking, stopReason: 'stop' },
+    { role: 'assistant', content: thinking, stopReason: 'aborted' },
+    { role: 'assistant', content: [], stopReason: 'error', errorMessage: '/private/path failed' },
+    { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' },
+  ]), [
+    { role: 'user', text: 'hi' }, { role: 'assistant', text: '[Stopped]' },
+    { role: 'assistant', text: '[Pi reported an error]' }, { role: 'assistant', text: 'done' },
+  ]);
+  const many = Array.from({ length: 150 }, (_, i) => ({ role: 'user', content: `m${i}` }));
+  many.push({ role: 'assistant', content: thinking, stopReason: 'stop' });
+  const kept = transcript(many);
+  assert.equal(kept.length, 100);
+  assert.deepEqual([kept[0].text, kept.at(-1).text], ['m50', 'm149']);
+});
+
+test('tool call summary picks the main field, collapses lines and caps its length', () => {
+  const call = (name, args) => messageText({ content: [{ type: 'toolCall', name, arguments: args }] });
+  assert.equal(call('bash', { command: 'npm test\n\t&& npm run   check', timeout: 5 }), '[Tool: bash] npm test && npm run check');
+  assert.equal(call('write', { path: 'out.txt', content: 'x'.repeat(10000) }), '[Tool: write] out.txt');
+  assert.equal(call('edit', { path: 'a.js', edits: [] }), '[Tool: edit] a.js');
+  assert.equal(call('grep', { pattern: 'a\nb  c', limit: 2, flags: [true, null] }), '[Tool: grep] {"pattern":"a\\nb c","limit":2,"flags":[true,null]}');
+  assert.equal(call('bash', { command: 42 }), '[Tool: bash] {"command":42}');
+  assert.equal(call('ls', {}), '[Tool: ls]');
+  assert.equal(call('ls', undefined), '[Tool: ls]');
+  assert.equal(call('odd', 'one\ntwo'), '[Tool: odd] one two');
+  assert.equal(call('odd\nname', 7), '[Tool: odd name] 7');
+  const cyclic = {}; cyclic.self = cyclic;
+  assert.equal(call('odd', cyclic), '[Tool: odd]');
+  assert.equal(call('odd', { big: 10n }), '[Tool: odd]');
+  const long = call('bash', { command: 'y'.repeat(5000) });
+  assert.equal(long, `[Tool: bash] ${'y'.repeat(299)}…`);
+  assert.equal(messageText({ content: [{ type: 'text', text: 'note' }, { type: 'toolCall', name: 'read', arguments: { path: 'a' } },
+    { type: 'toolCall', name: 'bash', arguments: { command: 'ls' } }] }), 'note\n[Tool: read] a\n[Tool: bash] ls');
 });
 
 // A stand-in for the service's side of the handshake. `token` is what it claims to know.
@@ -112,7 +155,7 @@ test('explicit attach, mutual proof, dedupe across reconnects, stale epochs and 
   assert.equal(connections, 0, 'loading the extension shares nothing');
   await p.run('attach');
   const state = await until(() => frames.find(f => f.type === 'state'));
-  assert.equal(state.session.messages[0].role, 'toolResult');
+  assert.deepEqual(state.session.messages, [{ role: 'toolResult', text: 'tool output' }, { role: 'assistant', text: '[Stopped]' }]);
   const command = { type: 'command', id: randomUUID(), sessionId: state.session.id, epoch: state.session.epoch, action: 'prompt', text: 'from phone', mode: 'followUp' };
   socket.send(JSON.stringify(command));
   socket.send(JSON.stringify(command));

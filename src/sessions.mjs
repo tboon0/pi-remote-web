@@ -3,12 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
-import { LIMITS, OperationError, isText, messageText } from './util.mjs';
+import { LIMITS, OperationError, isText, transcript, transcriptEntry } from './util.mjs';
 
 const ROLES = ['user', 'assistant', 'toolResult'];
 const DIALOGS = ['select', 'confirm', 'input', 'editor'];
 const PASSIVE_UI = ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_text'];
 const MAX_DIALOGS = 16;
+const MAX_QUEUED = 20;
 const MAX_SCANS = 2; // Listing previous conversations reads every session file of a project.
 const unknown = message => new OperationError(message, { unknown: true });
 const tooLarge = () => new OperationError('Pi response too large; outcome unknown', { unknown: true, code: 'tooLarge' });
@@ -27,6 +28,15 @@ function dialogFrom(record) {
       !isText(prefill, LIMITS.dialogValue) || !isText(placeholder, 2000) || !Array.isArray(options) || options.length > 100 ||
       (method === 'select' && !options.length) || !options.every(option => isText(option, 2000))) return null;
   return { id, method, title, message, prefill, placeholder, options: [...options] };
+}
+
+// Messages Pi holds until it can deliver them, from its complete-queue `queue_update` event.
+// Only the first MAX_QUEUED are kept; `total` counts them all so none looks lost.
+function queuedFrom(record) {
+  const list = (mode, items) => (Array.isArray(items) ? items : []).filter(text => typeof text === 'string')
+    .map(text => ({ mode, text: text.slice(0, LIMITS.messageText) }));
+  const all = [...list('steer', record.steering), ...list('followUp', record.followUp)];
+  return { queued: all.slice(0, MAX_QUEUED), total: all.length };
 }
 
 // Sessions started from the browser. Each one is a Pi process in RPC mode, spawned with
@@ -70,7 +80,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     const w = {
       path, piSessionId: undefined, identityUnknown: true, pending: new Map(), dialogs: new Map(), dialogWaiters: new Set(), stopping: false,
       state: { id, epoch: randomUUID(), kind: 'started', projectId: target.id, name: target.name, cwd: target.cwd,
-        busy: false, waiting: false, status: 'starting', messages: [], live: '', dialogs: [] },
+        busy: false, waiting: false, status: 'starting', messages: [], live: '', dialogs: [], queued: [], queuedTotal: 0, prompt: null },
     };
     workers.set(id, w);
     child.once('exit', () => { processes.delete(child); workers.delete(id); });
@@ -118,8 +128,7 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
     async function readHistory() {
       try {
         const history = await w.request({ type: 'get_messages' });
-        return (history?.messages ?? []).filter(m => ROLES.includes(m?.role)).slice(-LIMITS.messages)
-          .map(m => ({ role: m.role, text: messageText(m) }));
+        return transcript((history?.messages ?? []).filter(m => ROLES.includes(m?.role)));
       } catch (error) {
         if (error?.code !== 'tooLarge') throw error;
         return [{ role: 'assistant', text: '[Earlier messages are too large to show here]' }];
@@ -226,10 +235,13 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
         if (w.prompting) w.resync();
       } else if (record.type === 'agent_settled') {
         w.state.busy = false; w.state.live = ''; clearDialogs(w, entry => !entry.fromCommand); w.resync();
+      } else if (record.type === 'queue_update') {
+        ({ queued: w.state.queued, total: w.state.queuedTotal } = queuedFrom(record));
       } else if (record.type === 'message_update' && record.assistantMessageEvent?.type === 'text_delta') {
         w.state.live = (w.state.live + String(record.assistantMessageEvent.delta)).slice(-LIMITS.messageText);
       } else if (record.type === 'message_end' && ROLES.includes(record.message?.role)) {
-        w.state.messages = [...w.state.messages, { role: record.message.role, text: messageText(record.message) }].slice(-LIMITS.messages);
+        const entry = transcriptEntry(record.message);
+        if (entry) w.state.messages = [...w.state.messages, entry].slice(-LIMITS.messages);
         w.state.live = '';
       }
     }
@@ -361,7 +373,11 @@ export function createSessions({ projects, check = () => {}, cliPath, listSessio
           // The reply is awaited without a deadline, so a late one is still matched. Then
           // the identity is checked again, with the transcript after a slash command.
           const reply = w.request({ type: 'prompt', message: command.text, streamingBehavior: command.mode }, { wait: Infinity });
-          w.prompting = reply.then(() => {}, () => {}).finally(() => {
+          // The latest prompt and Pi's reply to it, so a browser that got `awaitingDialog`
+          // learns when Pi confirms or rejects that prompt later.
+          const outcome = state => { if (w.state.prompt?.id === command.id) w.state.prompt = { id: command.id, state }; };
+          w.state.prompt = { id: command.id, state: 'pending' };
+          w.prompting = reply.then(() => outcome('accepted'), error => outcome(error?.unknown ? 'unknown' : 'rejected')).finally(() => {
             w.prompting = undefined;
             w.resync({ history: command.text.trimStart().startsWith('/') });
           });

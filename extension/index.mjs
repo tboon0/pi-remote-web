@@ -5,7 +5,7 @@ import { CHALLENGE_HEADER, NONCE_HEADER, PROOF_HEADER, isNonce, newNonce, proof,
 import { ATTACHED_ACTIONS, validateCommand } from '../src/commands.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { Ledger } from '../src/ledger.mjs';
-import { LIMITS, OperationError, messageText } from '../src/util.mjs';
+import { LIMITS, OperationError, messageText, transcript } from '../src/util.mjs';
 
 const STATUS_KEY = 'pi-remote-web';
 const USAGE = 'Usage: /remote-web attach | detach | status';
@@ -20,10 +20,9 @@ export default function remoteWeb(pi) {
     if (!socket || socket.readyState !== WebSocket.OPEN || !context) return;
     if (socket.bufferedAmount > 2 * 1024 * 1024) { socket.terminate(); return; }
     try {
-      const messages = context.sessionManager.getBranch()
+      const messages = transcript(context.sessionManager.getBranch()
         .filter(entry => entry.type === 'message' && ['user', 'assistant', 'toolResult'].includes(entry.message?.role))
-        .slice(-LIMITS.messages)
-        .map(entry => ({ role: entry.message.role, text: messageText(entry.message) }));
+        .map(entry => entry.message));
       socket.send(JSON.stringify({ type: 'state', session: {
         id: attachment.sessionId, epoch: attachment.epoch,
         name: (context.sessionManager.getSessionName() || basename(context.cwd)).slice(0, LIMITS.name),

@@ -69,7 +69,7 @@ Loading the extension shares nothing. `/remote-web detach` stops sharing; `/remo
 - **Exact origins.** Requests must match the local address or the configured remote address exactly, in both `Host` and `Origin`.
 - **Private config.** The config stores a salted scrypt hash of the password, never the password.
 - **Sign-in limits.** At most 10 attempts a minute, for all clients together. Someone who can reach the address can lock you out for a minute; they cannot get in without the password.
-- **No saved transcripts.** The app keeps at most 100 recent messages per session in memory. Pi still saves its own session history. Tool output can contain secrets.
+- **No saved transcripts.** The app keeps at most 100 recent messages per session in memory. Pi still saves its own session history. Each tool call shows a one-line summary of its arguments (such as the bash command or file path), and tool output is shown too; both can contain secrets.
 - **"Submitted" means sent to Pi**, not finished. After a timeout or disconnect the outcome is unknown, and the page blocks new changes, also after a reload, until you confirm you checked. Nothing retries automatically.
 - **Sign-out.** If the server does not confirm a sign-out, the page stays cleared and offers **Retry sign-out**. Signing in again also ends the earlier sign-in. A browser that blocks tab storage asks you to sign in on every load.
 - **Project root is not a sandbox.** It limits which folders you can pick, not what Pi tools can do. Pi's own project-trust checks still apply. The root and its folders must belong to you alone: someone else who can rename or replace folders there could make Pi open a different folder or session from the one the app checked.

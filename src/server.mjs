@@ -50,12 +50,15 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
     allowedHosts: () => [config.port, server.address()?.port].filter(Boolean).map(port => new URL(localOrigin(port)).host),
     port: () => server.address().port, // The port this service really listens on.
   });
-  let loginWindow = 0, loginAttempts = 0, activeLogins = 0;
+  let loginWindow = 0, loginAttempts = 0, activeLogins = 0, closing = null;
 
+  // While stopping, every response closes its connection so keep-alive clients cannot hold the service open.
+  const headers = extra => ({ ...HEADERS, ...extra, ...(closing ? { Connection: 'close' } : {}) });
   const reply = (res, status, data, extra = {}) => {
-    if (!res.destroyed) res.writeHead(status, { ...HEADERS, 'Content-Type': 'application/json', ...extra }).end(JSON.stringify(data));
+    if (!res.destroyed) res.writeHead(status, headers({ 'Content-Type': 'application/json', ...extra })).end(JSON.stringify(data));
   };
   const fail = (res, status, error) => reply(res, status, { ok: false, error });
+  const stopping = res => fail(res, 503, 'Service is stopping');
   const cookieId = req => (req.headers.cookie ?? '').split(';').map(v => v.trim()).find(v => v.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
   const cookieHeader = (value, age, origin) =>
     `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${origin.startsWith('https:') ? '; Secure' : ''}`;
@@ -89,6 +92,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
       const input = await body(req);
       valid = await verifyCredentials(config.credentials, input?.username, input?.password);
     } finally { activeLogins--; }
+    if (closing) return stopping(res);
     if (!valid) return fail(res, 401, 'Invalid credentials');
     cookies.delete(cookieId(req)); // A new sign-in revokes the one this browser had.
     for (const [id, entry] of cookies) if (entry.expires <= Date.now()) cookies.delete(id);
@@ -117,6 +121,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (closing) return stopping(res);
       const origin = originByHost.get(req.headers.host);
       if (!origin) return fail(res, 403, 'Invalid Host');
       if ((req.headers.origin !== undefined && req.headers.origin !== origin) ||
@@ -126,7 +131,7 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
       if (req.method === 'GET' && ASSETS.has(req.url)) {
         const [file, type] = ASSETS.get(req.url);
         const data = await readFile(new URL(`../public/${file}`, import.meta.url));
-        return res.writeHead(200, { ...HEADERS, 'Content-Type': type }).end(data);
+        return res.writeHead(200, headers({ 'Content-Type': type })).end(data);
       }
       if (req.method === 'POST' && req.url === '/api/login') return await login(req, res, origin);
       if (!signedIn(req, origin)) return fail(res, 401, 'Sign in required');
@@ -173,16 +178,25 @@ export function createServer(config, { sessions = null, commandTimeoutMs = 15000
   server.headersTimeout = 10000;
   server.timeout = 90000; // Longer than the browser's 75-second wait for a start or command.
   server.keepAliveTimeout = 5000;
-  server.on('upgrade', attached.upgrade);
+  server.on('upgrade', (req, socket, head) => closing ? socket.destroy() : attached.upgrade(req, socket, head));
 
   return {
     server,
     isAttached: id => attached.has(id),
-    async close() {
-      sessions?.close();
-      await attached.close();
-      await new Promise(resolve => server.close(resolve));
-      cookies.clear();
+    // Finishes promptly even when a browser or proxy keeps a busy keep-alive connection open:
+    // new requests get 503 and close their connection, and connections still open after a short
+    // grace (a stalled upload, say) are cut.
+    close() {
+      closing ??= (async () => {
+        const stopped = new Promise(resolve => server.close(resolve)); // Also closes idle connections.
+        const force = setTimeout(() => server.closeAllConnections(), 1000);
+        sessions?.close();
+        await attached.close();
+        await stopped;
+        clearTimeout(force);
+        cookies.clear();
+      })();
+      return closing;
     },
   };
 }
