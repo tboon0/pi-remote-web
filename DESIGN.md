@@ -25,6 +25,7 @@ Accepted risks:
 - A prompt sent twice or lost after a timeout or network drop. The page says the outcome is unknown; the user checks the chat and decides. Nothing retries automatically.
 - Browsers send the `127.0.0.1` cookie to every local port, so other local web servers see the local sign-in cookie.
 - A conversation resumed from the phone while it is still open in a terminal. The page asks the user to confirm first.
+- After an extension command switches a Pi process to a conversation from another project, the page still shows the first project's name. The chat shows the new conversation.
 
 ## Non-goals
 

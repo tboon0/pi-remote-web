@@ -64,14 +64,11 @@ export function validateConfig(config) {
   const c = config.credentials;
   if (!hasOnly(c, ['username', 'algorithm', 'salt', 'hash']) || !validUsername(c.username) || c.algorithm !== 'scrypt' ||
       !/^[a-f0-9]{32}$/.test(c.salt ?? '') || !/^[a-f0-9]{64}$/.test(c.hash ?? '')) throw new Error('Invalid credentials');
-  if (typeof config.agentToken !== 'string' || !/^[A-Za-z0-9_-]{43,128}$/.test(config.agentToken)) throw new Error('Invalid agentToken');
   if (!absolutePath(config.root)) throw new Error('Project root must be an absolute path');
   if (!isObject(config.pi) || !hasOnly(config.pi, ['cliPath', 'sdkPath']) ||
       !scriptPath(config.pi.cliPath) || !scriptPath(config.pi.sdkPath)) throw new Error('Invalid Pi install paths');
-  if (!Number.isInteger(config.maxProcesses) || config.maxProcesses < 1 || config.maxProcesses > 32) {
-    throw new Error('maxProcesses must be 1–32');
-  }
-  return config;
+  const { agentToken, maxProcesses, ...current } = config;
+  return current;
 }
 
 export function loadConfig(path = configPath()) {
@@ -79,12 +76,11 @@ export function loadConfig(path = configPath()) {
   return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
 }
 
-export function createConfig(path, { username, password, root, pi, port = DEFAULT_PORT, remoteOrigin, maxProcesses = 4 }) {
+export function createConfig(path, { username, password, root, pi, port = DEFAULT_PORT, remoteOrigin }) {
   const config = validateConfig({
     port, ...(remoteOrigin ? { remoteOrigin } : {}),
     credentials: hashCredentials(username, password),
-    agentToken: randomBytes(32).toString('base64url'),
-    root, pi, maxProcesses,
+    root, pi,
   });
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
@@ -93,7 +89,7 @@ export function createConfig(path, { username, password, root, pi, port = DEFAUL
 
 // Validates first, then replaces the file atomically, so a bad change leaves it untouched.
 export function saveConfig(path, config) {
-  validateConfig(config);
+  config = validateConfig(config);
   const temporary = `${path}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx', mode: 0o600 });

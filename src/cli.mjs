@@ -4,7 +4,6 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
-import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_PORT, MIN_PASSWORD_LENGTH, configPath, createConfig, hashCredentials, loadConfig, localOrigin, saveConfig,
   validateRemoteOrigin,
@@ -136,16 +135,12 @@ function portInUse(port) {
 }
 
 export async function start(config) {
-  const { SessionManager } = await import(pathToFileURL(config.pi.sdkPath).href);
-  if (typeof SessionManager?.list !== 'function') throw new Error('This Pi version has no SessionManager.list API');
-  const { projects, check } = discoverProjects(config.root);
-  let app;
+  const projects = discoverProjects(config.root);
   const sessions = createSessions({
-    projects, check, cliPath: config.pi.cliPath, maxProcesses: config.maxProcesses,
+    projects, cliPath: config.pi.cliPath,
     listSessions: (cwd, signal) => listSessionsInChild(config.pi.sdkPath, cwd, signal),
-    isAttached: id => app?.isAttached(id) ?? false,
   });
-  app = createServer(config, { sessions });
+  const app = createServer(config, { sessions });
   await new Promise((resolveListen, reject) => {
     app.server.once('error', reject);
     app.server.listen(config.port, '127.0.0.1', resolveListen);

@@ -9,23 +9,17 @@
     "type": "git",
     "url": "https://github.com/tboon0/pi-remote-web.git"
   },
-  "keywords": ["pi-package", "pi", "remote", "mobile", "tailscale"],
+  "keywords": ["pi", "remote", "mobile", "tailscale"],
   "engines": {
     "node": ">=22.19"
   },
   "bin": {
     "pi-remote-web": "bin/pi-remote-web.mjs"
   },
-  "files": ["bin", "extension", "src", "public", "README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
-  "pi": {
-    "extensions": ["./extension/index.mjs"]
-  },
+  "files": ["bin", "src", "public", "README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
   "scripts": {
     "start": "node bin/pi-remote-web.mjs",
     "test": "node --test test/*.test.mjs",
     "check": "node scripts/check.mjs"
-  },
-  "dependencies": {
-    "ws": "8.22.1"
   }
 }

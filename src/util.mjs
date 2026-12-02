@@ -1,11 +1,9 @@
-// Small shared validators and limits. Every value from a browser, an agent or Pi is untrusted.
+// Small shared validators and limits. Every value from a browser or Pi is untrusted.
 
 export const LIMITS = Object.freeze({
   messages: 100,
   messageText: 8000,
   prompt: 16000,
-  name: 200,
-  dialogValue: 8000,
 });
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -16,15 +14,9 @@ export const hasOnly = (value, keys) => isObject(value) && Object.keys(value).ev
 export const isText = (value, max) => typeof value === 'string' && value.length <= max;
 export const isFilled = (value, max) => isText(value, max) && value.trim().length > 0;
 
-// An error whose message is safe to show in the browser. `unknown` means Pi may or may
-// not have received the request; callers must never retry it automatically. `code` names
-// the error on the extension socket, so the server never forwards a peer's own text.
+// Only these errors carry text safe to show in the browser.
 export class OperationError extends Error {
-  constructor(message, { unknown = false, code } = {}) {
-    super(message);
-    this.unknown = unknown;
-    this.code = code;
-  }
+  constructor(message, status = 409) { super(message); this.status = status; }
 }
 
 // The field that says what a built-in tool call does; other tools show all arguments.

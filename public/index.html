@@ -12,112 +12,35 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="appbar">
-    <button id="back" type="button" class="icon-button" aria-label="Back" hidden>←</button>
-    <div class="appbar-titles">
-      <h1 id="view-title">Pi Remote</h1>
-      <p id="view-subtitle" class="appbar-subtitle"></p>
-    </div>
-    <span id="connection" role="status">Connecting…</span>
-    <button id="open-settings" type="button" class="icon-button" aria-label="Conversation settings" hidden>⋯</button>
-    <button id="logout" type="button" class="secondary small" hidden>Log out</button>
-  </header>
-  <p id="error" class="error banner" role="alert" hidden></p>
-  <section id="uncertain" class="error banner" role="alert" hidden aria-label="Outcome unknown">
-    <p id="uncertain-text"></p>
-    <button id="uncertain-resolve" type="button" class="secondary wide">I checked; allow new changes</button>
-  </section>
-
-  <main id="views">
-    <section id="login-panel" class="view scroll" hidden aria-labelledby="login-title">
-      <div class="card login-card">
-        <h2 id="login-title">Sign in</h2>
-        <form id="login-form">
-          <label for="username">Username</label>
-          <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
-          <label for="password">Password</label>
-          <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
-          <button id="login-button" type="submit">Sign in</button>
-        </form>
-        <button id="logout-retry" type="button" class="secondary wide" hidden>Retry sign-out</button>
-      </div>
-    </section>
-
-    <section id="home-view" class="view scroll" hidden aria-label="Conversations and projects">
+  <header class="appbar"><button id="back" class="secondary" hidden>Back</button><h1 id="title">Pi Remote</h1><button id="logout" class="secondary" hidden>Sign out</button></header>
+  <p id="error" role="alert" hidden></p>
+  <main>
+    <form id="login" hidden>
+      <h2>Sign in</h2>
+      <label>Username<input id="username" autocomplete="username" autocapitalize="none" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button>Sign in</button>
+    </form>
+    <section id="home" hidden>
       <p class="notice">Remote prompts have your full Pi tool permissions.</p>
-      <h2 class="section-title">Live conversations</h2>
-      <ul id="session-list" class="card-list"></ul>
-      <p id="session-empty" class="muted" hidden>No live conversations. Start one in a project below, or run <code>/remote-web attach</code> in a Pi terminal.</p>
-      <div id="project-section" hidden>
-        <h2 class="section-title">Projects</h2>
-        <p class="muted">Start a new conversation or resume a previous one. It keeps running while this browser is closed.</p>
-        <ul id="project-list" class="card-list"></ul>
-      </div>
-      <p class="muted footnote">Updates run only while this page is visible. Nothing is retried automatically. If an outcome is unknown, changes stay locked, also after a reload, until you confirm you checked.</p>
+      <h2>Live conversations</h2><div id="sessions"></div>
+      <h2>Projects</h2><div id="projects"></div>
     </section>
-
-    <section id="project-view" class="view" hidden aria-label="Project">
-      <div class="scroll project-scroll">
-        <button id="new-session" type="button" class="wide">+ New conversation</button>
-        <p id="manager-status" class="muted" role="status"></p>
-        <div id="project-live-section" hidden>
-          <h2 class="section-title">Live in this project</h2>
-          <ul id="project-live-list" class="card-list"></ul>
-        </div>
-        <div class="section-row">
-          <h2 class="section-title">Previous conversations</h2>
-          <button id="load-archives" type="button" class="secondary small">Refresh</button>
-        </div>
-        <ul id="archive-list" class="card-list"></ul>
-        <p id="archive-empty" class="muted" hidden></p>
-      </div>
-      <div id="resume-panel" class="sheet" hidden>
-        <p class="sheet-title">Resume <strong id="resume-name"></strong>?</p>
-        <label class="check-label"><input id="resume-exclusive" type="checkbox"> This conversation is not open in another Pi terminal or process.</label>
-        <div class="actions"><button id="resume-cancel" type="button" class="secondary">Cancel</button><button id="resume-session" type="button" disabled>Resume</button></div>
-      </div>
+    <section id="project" hidden>
+      <button id="start">New conversation</button>
+      <h2>Previous conversations</h2><div id="archives"></div>
     </section>
-
-    <section id="chat-view" class="view" hidden aria-label="Conversation">
-      <div class="chat-body">
-      <div id="chat-scroll" class="scroll" role="region" tabindex="0" aria-label="Conversation transcript">
-        <p id="chat-missing" class="notice" hidden>This conversation is no longer attached. Go back to choose another one.</p>
-        <div id="messages"></div>
-        <section id="live-panel" hidden aria-labelledby="live-title"><h3 id="live-title">Live activity</h3><pre id="live"></pre></section>
-        <section id="queued" class="notice" role="status" aria-label="Messages queued for Pi" hidden></section>
-        <p id="waiting" class="notice" role="status" hidden>Pi is waiting for an answer in the terminal. This question can't be answered here. If you can't reach the terminal, use Stop to cancel the current work.</p>
-        <section id="dialogs" aria-label="Questions requiring your answer" hidden></section>
+    <section id="chat" hidden>
+      <div id="scroll">
+        <p id="status" role="status"></p><div id="messages"></div><pre id="live"></pre>
+        <div id="queued"></div><div id="dialogs"></div>
       </div>
-      <button id="latest" class="secondary latest" type="button" hidden>Latest ↓</button>
-      </div>
-      <div class="chat-footer">
-        <section id="operation" hidden aria-label="Command outcome">
-          <p id="operation-status" role="alert"></p>
-        </section>
-        <form id="composer">
-          <label for="draft" class="visually-hidden">Message</label>
-          <textarea id="draft" rows="1" maxlength="16000" placeholder="Message Pi" autocomplete="off"></textarea>
-          <div class="composer-row">
-            <label for="mode" class="visually-hidden">When Pi is busy</label>
-            <select id="mode" aria-label="When Pi is busy"><option value="steer">If busy: steer</option><option value="followUp">If busy: follow-up</option></select>
-            <button id="abort" type="button" class="secondary" disabled>Stop</button>
-            <button id="send" type="submit" disabled>Send</button>
-          </div>
-        </form>
-      </div>
-    </section>
-
-    <section id="settings-view" class="view scroll" hidden aria-label="Conversation settings">
-      <form id="rename-form" class="card">
-        <label for="rename">Conversation title</label>
-        <input id="rename" maxlength="200" placeholder="A short summary of this conversation">
-        <button id="rename-save" type="submit" class="wide">Save title</button>
+      <form id="composer">
+        <label for="draft">Message Pi</label><textarea id="draft" maxlength="16000" rows="2"></textarea>
+        <div class="actions"><select id="mode" aria-label="When Pi is busy"><option value="steer">If busy: steer</option><option value="followUp">If busy: follow-up</option></select>
+        <button id="abort" type="button" class="secondary">Stop</button><button id="send">Send</button></div>
       </form>
-      <div id="close-card" class="card" hidden>
-        <p class="muted">Closing stops this Pi process. You can resume the saved conversation later from its project page.</p>
-        <button id="close-session" type="button" class="danger wide">Close conversation</button>
-      </div>
-      <p id="session-action-status" class="muted" role="status"></p>
+      <button id="close" class="secondary">Close conversation</button>
     </section>
   </main>
 </body>

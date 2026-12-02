@@ -11,4 +11,4 @@ async function walk(dir) {
     }
   }
 }
-for (const dir of ['bin', 'src', 'extension', 'public', 'scripts', 'test']) await walk(dir);
+for (const dir of ['bin', 'src', 'public', 'scripts', 'test']) await walk(dir);

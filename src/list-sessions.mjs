@@ -3,16 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { OperationError } from './util.mjs';
 
 const HELPER = fileURLToPath(new URL('./list-child.mjs', import.meta.url));
-const MAX_OUTPUT = 4 * 1024 * 1024;
 
 // Pi's session listing reads the text of every session in a project. It runs in a child
 // process with its own heap limit, is killed at the deadline, and sends back only the
-// newest `maxEntries` entries' metadata, so a large project cannot exhaust the service.
-export function listSessionsInChild(sdkPath, cwd, signal, { maxEntries = 500, heapMb = 256 } = {}) {
+// newest 500 entries' metadata, so a large project cannot exhaust the service.
+export function listSessionsInChild(sdkPath, cwd, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [`--max-old-space-size=${heapMb}`, HELPER, sdkPath, cwd, String(maxEntries)],
+    const child = spawn(process.execPath, ['--max-old-space-size=256', HELPER, sdkPath, cwd],
       { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
-    let output = '', bytes = 0, done = false;
+    let output = '', done = false;
     const finish = (error, value) => {
       if (done) return;
       done = true;
@@ -24,11 +23,7 @@ export function listSessionsInChild(sdkPath, cwd, signal, { maxEntries = 500, he
     if (signal?.aborted) return timeout();
     signal?.addEventListener('abort', timeout, { once: true });
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      bytes += Buffer.byteLength(chunk);
-      if (bytes > MAX_OUTPUT) return finish('Could not read previous conversations');
-      output += chunk;
-    });
+    child.stdout.on('data', chunk => { output += chunk; });
     child.on('error', () => finish('Could not read previous conversations'));
     child.on('close', code => {
       if (code !== 0) return finish('Could not read previous conversations');
