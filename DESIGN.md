@@ -80,7 +80,7 @@ At startup the root and its direct, non-hidden, non-symlink subfolders become pr
 | --- | --- |
 | `POST /api/login`, `POST /api/logout` | Sign in, sign out |
 | `GET /api/state` | `{projects, sessions}`. Each session: `id, projectId, name, busy, status, messages, live, dialogs, queued` |
-| `GET /api/archives?projectId=` | Previous conversations of one project |
+| `GET /api/archives?projectId=` | Previous conversations of one project. Each: `archiveId, name, firstMessage, modified`; `firstMessage` is the first prompt, shown when there is no name |
 | `POST /api/sessions` | `{projectId, archiveId?}`: start or resume; returns `{sessionId}` |
 | `POST /api/command` | `{sessionId, action, ...}`: `prompt {text, mode}`, `abort`, `stop`, `answer {dialogId, value \| confirmed \| cancelled}` |
 
@@ -103,7 +103,7 @@ Error messages reach the browser only when the code made them safe (`OperationEr
 
 ## Limits
 
-100 messages of 8,000 characters per session, a 300-character summary of each tool call's arguments, 16,000-character prompts, 64 KiB request bodies, 8 MiB RPC lines, 4 Pi processes, 10 sign-ins a minute. Previous conversations: the newest 500 per project, read in a child process with a 256 MiB heap and a 30-second limit.
+100 messages of 8,000 characters per session, a 300-character summary of each tool call's arguments, 16,000-character prompts, 64 KiB request bodies, 8 MiB RPC lines, 4 Pi processes, 10 sign-ins a minute. Previous conversations: the newest 500 per project, each first prompt cut to one line of 100 characters, read in a child process with a 256 MiB heap and a 30-second limit.
 
 ## Testing
 

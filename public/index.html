@@ -12,7 +12,12 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="appbar"><button id="back" class="secondary" hidden>Back</button><h1 id="title">Pi Remote</h1><button id="logout" class="secondary" hidden>Sign out</button></header>
+  <header class="appbar">
+    <button id="back" class="secondary icon" aria-label="Back" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <h1 id="title">Pi Remote</h1>
+    <button id="logout" class="secondary" hidden>Sign out</button>
+    <button id="close" class="danger" aria-label="Close conversation" hidden>Close</button>
+  </header>
   <p id="error" role="alert" hidden></p>
   <main>
     <form id="login" hidden>
@@ -32,15 +37,15 @@
     </section>
     <section id="chat" hidden>
       <div id="scroll">
-        <p id="status" role="status"></p><div id="messages"></div><pre id="live"></pre>
+        <div id="messages"></div><div id="live"></div>
         <div id="queued"></div><div id="dialogs"></div>
       </div>
       <form id="composer">
-        <label for="draft">Message Pi</label><textarea id="draft" maxlength="16000" rows="2"></textarea>
+        <div class="composer-head"><label for="draft">Message Pi</label><p id="status" role="status"></p></div>
+        <textarea id="draft" maxlength="16000" rows="2"></textarea>
         <div class="actions"><select id="mode" aria-label="When Pi is busy"><option value="steer">If busy: steer</option><option value="followUp">If busy: follow-up</option></select>
         <button id="abort" type="button" class="secondary">Stop</button><button id="send">Send</button></div>
       </form>
-      <button id="close" class="secondary">Close conversation</button>
     </section>
   </main>
 </body>

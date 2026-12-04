@@ -188,7 +188,7 @@ export function createSessions({ projects, cliPath, listSessions, spawn = spawnP
       return entries.filter(e => e.cwd === cwd && e.path).map(e => {
         const archiveId = [...previous].find(([, path]) => path === e.path)?.[0] ?? randomUUID();
         paths.set(archiveId, e.path);
-        return { archiveId, name: e.name || 'Untitled session', modified: e.modified };
+        return { archiveId, name: e.name || '', firstMessage: e.firstMessage || '', modified: e.modified };
       });
     },
     async start({ projectId, archiveId }) {
