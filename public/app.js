@@ -65,7 +65,8 @@ function activity(s) {
 function home() {
   show('home');
   $('sessions').replaceChildren(...state.sessions.map(s =>
-    card(s.name, activity(s), () => chat(s.id), 'live', s.dialogs?.length ? 'attention' : s.busy ? 'busy' : '')));
+    card(s.name, `${state.projects.find(p => p.id === s.projectId)?.name ?? ''} · ${activity(s)}`, () => chat(s.id), 'live',
+      s.dialogs?.length ? 'attention' : s.busy ? 'busy' : '')));
   if (!state.sessions.length) $('sessions').textContent = 'No live conversations. Choose a project below.';
   $('projects').replaceChildren(...state.projects.map(p => button(p.name, () => project(p))));
 }

@@ -12,7 +12,7 @@ function fakeChild(info) {
   child.stdin.on('data', chunk => {
     const r = JSON.parse(chunk); sent.push(r);
     if (r.type === 'abort') return queueMicrotask(() => child.emit('exit', 1));
-    if (r.type !== 'extension_ui_response') emit({ type: 'response', id: r.id, success: true, data: r.type === 'get_state' ? info : { messages: [] } });
+    if (r.type !== 'extension_ui_response') emit({ type: 'response', id: r.id, success: true, data: r.type === 'get_state' ? info : { messages: info.messages ?? [] } });
   });
   child.stdin.on('finish', () => child.emit('exit', 0));
   return { child, sent, emit };
@@ -92,4 +92,17 @@ test('a failed reply shows only when Pi will not retry it', async t => {
   reply('error'); f.emit({ type: 'agent_end', willRetry: false });
   await tick();
   assert.deepEqual(messages(), ['Done', '[Pi reported an error]']);
+});
+
+test('a conversation is named by Pi, else by its first prompt', async t => {
+  const info = { messages: [] }, { child, emit } = fakeChild(info);
+  const f = await fakePi(t, { spawn: () => child });
+  const [state] = f.sessions.snapshots(), settle = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.name, 'New conversation');
+  info.messages = [{ role: 'user', content: `  Fix the\nlogin ${'x'.repeat(200)}` }, { role: 'user', content: 'Later' }];
+  emit({ type: 'agent_settled' }); await settle();
+  assert.equal(state.name, `Fix the login ${'x'.repeat(85)}…`);
+  info.sessionName = 'Login fix';
+  emit({ type: 'agent_settled' }); await settle();
+  assert.equal(state.name, 'Login fix');
 });

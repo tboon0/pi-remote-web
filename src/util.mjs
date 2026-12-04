@@ -23,6 +23,12 @@ export class OperationError extends Error {
 const TOOL_FIELDS = Object.freeze({ bash: 'command', read: 'path', write: 'path', edit: 'path' });
 const oneLine = value => value.replace(/\s+/g, ' ').trim();
 
+// A prompt as a conversation label: one line, at most 100 characters.
+export function promptLabel(text) {
+  const line = oneLine(String(text ?? ''));
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line;
+}
+
 // One line for a tool call: `[Tool: name] summary`. The summary is capped at 300
 // characters and can hold secrets, just like tool output.
 function toolCallText(block) {

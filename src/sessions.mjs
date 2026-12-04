@@ -2,7 +2,7 @@ import { spawn as spawnProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { LIMITS, OperationError, transcript, transcriptEntry } from './util.mjs';
+import { LIMITS, OperationError, messageText, promptLabel, transcript, transcriptEntry } from './util.mjs';
 
 const MAX_PROCESSES = 4;
 const MAX_LINE = 8 * 1024 * 1024;
@@ -37,10 +37,10 @@ function readLines(stream, receive, oversized) {
 }
 
 function worker(child, project, path, isOpen, onExit) {
-  const state = { id: randomUUID(), projectId: project.id, name: project.name, busy: false, status: 'starting',
+  const state = { id: randomUUID(), projectId: project.id, name: 'New conversation', busy: false, status: 'starting',
     messages: [], live: '', dialogs: [], queued: [] };
   const pending = new Map(), dialogTimers = new Map();
-  let stopping = false, failed = null;
+  let stopping = false, failed = null, firstPrompt = '';
   const append = entry => { state.messages = [...state.messages, entry].slice(-LIMITS.messages); };
   function write(record) {
     return new Promise((resolve, reject) => {
@@ -70,20 +70,23 @@ function worker(child, project, path, isOpen, onExit) {
           stop();
           throw new OperationError(state.status);
         }
-        state.messages = [];
+        state.messages = []; firstPrompt = '';
         path = next;
       }
     }
-    state.name = info.sessionName || project.name;
     try {
       const history = await request('get_messages');
-      state.messages = transcript(history.messages.filter(m => roles.includes(m?.role)));
+      const messages = history.messages.filter(m => roles.includes(m?.role));
+      state.messages = transcript(messages);
+      firstPrompt = promptLabel(messageText(messages.find(m => m.role === 'user')));
     } catch (error) {
       if (error.status !== 504) throw error;
       // Oversized replies are dropped. Keep message_end events, including newer ones.
       if (!state.messages.some(m => m.text === 'Earlier history unavailable')) {
         append({ role: 'assistant', text: 'Earlier history unavailable' });
       }
+    } finally {
+      state.name = info.sessionName || firstPrompt || 'New conversation';
     }
   }
   function update() { refresh().catch(() => { if (!stopping) state.status = 'Could not read conversation'; }); }
