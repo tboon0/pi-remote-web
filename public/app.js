@@ -4,6 +4,9 @@ const $ = id => document.getElementById(id);
 const unknown = 'This may have reached Pi. Check the chat before you send it again.';
 let view = 'login', projectId, sessionId, changing = false, polling = false, atEnd = true;
 let state = { projects: [], sessions: [] };
+// The model list of the open project, and the model and thinking level chosen for new
+// conversations. Kept in memory only: a reload goes back to Pi's defaults.
+let catalog = null, pick = null;
 
 function node(tag, text) {
   const el = document.createElement(tag);
@@ -22,6 +25,7 @@ function show(next, title = 'Pi Remote') {
   $('back').hidden = view !== 'project' && view !== 'chat';
   $('logout').hidden = view !== 'home';
   $('close').hidden = view !== 'chat';
+  $('subtitle').hidden = true;
   $('title').textContent = title;
 }
 function controls() {
@@ -70,8 +74,68 @@ function home() {
   if (!state.sessions.length) $('sessions').textContent = 'No live conversations. Choose a project below.';
   $('projects').replaceChildren(...state.projects.map(p => button(p.name, () => project(p))));
 }
+const key = m => m ? `${m.provider}\n${m.id}` : '';
+// A model name and its thinking level as two spans, so a line breaks between them.
+function modelLabel(el, name, thinking) {
+  const level = node('span', thinking && `Thinking: ${thinking}`); level.className = 'thinking';
+  el.replaceChildren(node('span', name), ' ', ...(thinking ? [level] : []));
+}
+const modelOf = p => catalog?.models?.find(m => key(m) === key(p));
+// A button in a radio group, such as a model row or a thinking-level pill.
+function radio(el, value, click) {
+  el.setAttribute('role', 'radio'); el.dataset.value = value; el.onclick = click; return el;
+}
+// Keep the thinking level if the model offers it, else Pi's default, else the model's first.
+function choose(m, thinking) {
+  const levels = m.levels, fallback = catalog.defaults?.thinking;
+  pick = { provider: m.provider, id: m.id,
+    thinking: levels.includes(thinking) ? thinking : levels.includes(fallback) ? fallback : levels[0] };
+  renderSetup();
+}
+function openSetup(open) {
+  $('setup-panel').hidden = !open; $('setup-toggle').setAttribute('aria-expanded', String(open));
+  // Centre the chosen model in the list without scrolling the page.
+  const list = $('model-list'), row = list.querySelector('[aria-checked="true"]');
+  if (open && row) {
+    const l = list.getBoundingClientRect(), r = row.getBoundingClientRect();
+    list.scrollTop += r.top - l.top - (l.height - r.height) / 2;
+  }
+}
+function renderSetup() {
+  const m = modelOf(pick);
+  if (m) modelLabel($('setup-summary'), m.name, pick.thinking);
+  else $('setup-summary').textContent = catalog ? "Pi's default model" : 'Loading models…';
+  $('setup-note').textContent = catalog?.error ? `${catalog.error}. New conversations use Pi's defaults.` : 'Model for new conversations';
+  $('setup-toggle').querySelector('.change').hidden = !catalog?.models;
+  for (const row of $('model-list').children) row.setAttribute('aria-checked', String(row.dataset.value === key(m)));
+  if ($('thinking').dataset.model !== key(m)) {
+    $('thinking').replaceChildren(...(m?.levels ?? []).map(level =>
+      radio(button(level, undefined, 'pill'), level, () => choose(m, level))));
+    $('thinking').dataset.model = key(m);
+  }
+  for (const pill of $('thinking').children) pill.setAttribute('aria-checked', String(pill.dataset.value === pick?.thinking));
+  $('thinking-group').hidden = !m?.levels.length;
+}
+async function loadModels(p) {
+  catalog = null; openSetup(false); $('model-list').replaceChildren(); renderSetup();
+  try {
+    const list = await request(`/api/models?projectId=${encodeURIComponent(p.id)}`);
+    if (view !== 'project' || projectId !== p.id) return;
+    catalog = { projectId: p.id, models: list.models, defaults: list.defaults };
+    $('model-list').replaceChildren(...list.models.map(m => radio(card(m.name, m.provider, undefined, 'choice'), key(m), () => choose(m, pick?.thinking))));
+    const current = modelOf(pick) ? pick : list.defaults, m = modelOf(current);
+    pick = null;
+    if (m) choose(m, current.thinking);
+    controls();
+  } catch (e) {
+    if (view !== 'project' || projectId !== p.id) return;
+    catalog = { projectId: p.id, error: e.status ? e.message : 'Could not load models' };
+  }
+  renderSetup();
+}
 async function project(p) {
   projectId = p.id; show('project', p.name);
+  void loadModels(p);
   $('archives').textContent = 'Loading…';
   try {
     const { archives } = await request(`/api/archives?projectId=${encodeURIComponent(p.id)}`);
@@ -88,8 +152,11 @@ async function project(p) {
     controls();
   } catch (e) { error(e.status ? e.message : 'Could not load previous conversations'); }
 }
+// A new conversation starts with the chosen model; a resumed one keeps its own.
 function start(archiveId) {
-  return change('/api/sessions', { projectId, archiveId }, data => { chat(data.sessionId); void poll(); });
+  const m = !archiveId && catalog?.projectId === projectId && modelOf(pick);
+  const choice = m ? { provider: m.provider, model: m.id, thinking: pick.thinking } : {};
+  return change('/api/sessions', { projectId, archiveId, ...choice }, data => { chat(data.sessionId); void poll(); });
 }
 function chat(id) {
   sessionId = id; $('draft').value = ''; atEnd = true; show('chat', 'Conversation');
@@ -149,6 +216,9 @@ function messageCards(messages) {
 function renderChat() {
   const s = state.sessions.find(item => item.id === sessionId);
   $('title').textContent = s?.name || 'Conversation';
+  // The server label is "name · Thinking: level", or just the name.
+  const [name, thinking] = (s?.model || '').split(' · Thinking: ');
+  modelLabel($('subtitle'), name, thinking); $('subtitle').hidden = !s?.model;
   $('status').textContent = s ? activity(s) : 'Conversation unavailable';
   $('status').className = s?.dialogs?.length ? 'attention' : s?.busy ? 'busy' : '';
   $('messages').replaceChildren(...messageCards(s?.messages || []));
@@ -191,6 +261,8 @@ $('logout').onclick = async () => {
 };
 $('back').onclick = home;
 $('start').onclick = () => start();
+$('setup-toggle').onclick = () => { if (catalog?.models) openSetup($('setup-panel').hidden); };
+$('setup-done').onclick = () => { openSetup(false); $('setup-toggle').focus(); };
 $('draft').oninput = controls;
 // Tapping Send must not move focus off the draft, or the phone keyboard closes.
 $('send').onmousedown = event => event.preventDefault();

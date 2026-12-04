@@ -14,7 +14,7 @@
 <body>
   <header class="appbar">
     <button id="back" class="secondary icon" aria-label="Back" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <h1 id="title">Pi Remote</h1>
+    <div class="titles"><h1 id="title">Pi Remote</h1><p id="subtitle" hidden></p></div>
     <button id="logout" class="secondary" hidden>Sign out</button>
     <button id="close" class="danger" aria-label="Close conversation" hidden>Close</button>
   </header>
@@ -32,6 +32,17 @@
       <h2>Projects</h2><div id="projects"></div>
     </section>
     <section id="project" hidden>
+      <div id="setup">
+        <button id="setup-toggle" type="button" class="card" aria-expanded="false" aria-controls="setup-panel">
+          <span class="setup-text"><span id="setup-note" class="meta">Model for new conversations</span><span id="setup-summary"></span></span>
+          <span class="change" aria-hidden="true">Change</span>
+        </button>
+        <div id="setup-panel" hidden>
+          <h3 id="model-heading">Model</h3><div id="model-list" role="radiogroup" aria-labelledby="model-heading"></div>
+          <div id="thinking-group"><h3 id="thinking-heading">Thinking</h3><div id="thinking" role="radiogroup" aria-labelledby="thinking-heading"></div></div>
+          <button id="setup-done" type="button">Done</button>
+        </div>
+      </div>
       <button id="start">New conversation</button>
       <h2>Previous conversations</h2><div id="archives"></div>
     </section>

@@ -106,3 +106,24 @@ test('a conversation is named by Pi, else by its first prompt', async t => {
   emit({ type: 'agent_settled' }); await settle();
   assert.equal(state.name, 'Login fix');
 });
+
+test('a new conversation starts only with a listed model and thinking level', async t => {
+  const models = [{ provider: 'acme', id: 'smart', name: 'Smart', levels: ['off', 'high'] },
+    { provider: 'acme', id: 'plain', name: 'Plain', levels: [] }];
+  const spawned = [];
+  const sessions = createSessions({ projects: [{ id: 'p', name: 'Project', cwd: process.cwd() }], listModels: async () => ({ models }),
+    spawn: (_, args) => { spawned.push(args.slice(3)); return fakeChild({ model: { name: 'Smart', reasoning: true }, thinkingLevel: 'high' }).child; } });
+  t.after(() => sessions.close());
+  const smart = { projectId: 'p', provider: 'acme', model: 'smart', thinking: 'high' };
+  await assert.rejects(sessions.start(smart), { status: 400 });
+  await sessions.listModels('p');
+  for (const choice of [{ model: 'other' }, { thinking: 'medium' }, { thinking: undefined }, { provider: 'other' },
+    { model: 'plain', thinking: 'off' }, { provider: undefined, model: undefined }]) {
+    await assert.rejects(sessions.start({ ...smart, ...choice }), { status: 400 });
+  }
+  assert.deepEqual(spawned, []);
+  await sessions.start(smart);
+  await sessions.start({ projectId: 'p', provider: 'acme', model: 'plain' });
+  assert.deepEqual(spawned, [['--provider', 'acme', '--model', 'smart', '--thinking', 'high'], ['--provider', 'acme', '--model', 'plain']]);
+  assert.equal(sessions.snapshots()[0].model, 'Smart · Thinking: high');
+});

@@ -8,7 +8,7 @@ import {
   DEFAULT_PORT, MIN_PASSWORD_LENGTH, configPath, createConfig, hashCredentials, loadConfig, localOrigin, saveConfig,
   validateRemoteOrigin,
 } from './config.mjs';
-import { listSessionsInChild } from './list-sessions.mjs';
+import { listInChild } from './list-sessions.mjs';
 import { discoverPi } from './pi-install.mjs';
 import { discoverProjects } from './projects.mjs';
 import { createServer } from './server.mjs';
@@ -138,7 +138,8 @@ export async function start(config) {
   const projects = discoverProjects(config.root);
   const sessions = createSessions({
     projects, cliPath: config.pi.cliPath,
-    listSessions: (cwd, signal) => listSessionsInChild(config.pi.sdkPath, cwd, signal),
+    listSessions: (cwd, signal) => listInChild('sessions', config.pi.sdkPath, cwd, signal),
+    listModels: (cwd, signal) => listInChild('models', config.pi.sdkPath, cwd, signal),
   });
   const app = createServer(config, { sessions });
   await new Promise((resolveListen, reject) => {

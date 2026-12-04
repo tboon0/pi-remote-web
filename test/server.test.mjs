@@ -61,5 +61,10 @@ test('unknown sessions and malformed input are refused', async t => {
   for (const body of ['{', {}, 'x'.repeat(65537), { sessionId: 's', action: 'prompt', mode: 'steer', text: 'x'.repeat(16001) }]) {
     assert.equal((await send('/api/command', body)).status, 400);
   }
-  assert.equal((await send('/api/sessions', { projectId: 'p', path: 'file' })).status, 400);
+  const archiveId = '00000000-0000-4000-8000-000000000000';
+  for (const body of [{ projectId: 'p', path: 'file' }, { projectId: 'p', archiveId, provider: 'acme', model: 'smart' },
+    { projectId: 'p', provider: 'acme', model: 7 }, { projectId: 'p', provider: 'acme', model: 'x'.repeat(201) }]) {
+    assert.equal((await send('/api/sessions', body)).status, 400);
+  }
+  assert.equal((await send('/api/models?projectId=p&x=1')).status, 400);
 });

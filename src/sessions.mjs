@@ -37,7 +37,7 @@ function readLines(stream, receive, oversized) {
 }
 
 function worker(child, project, path, isOpen, onExit) {
-  const state = { id: randomUUID(), projectId: project.id, name: 'New conversation', busy: false, status: 'starting',
+  const state = { id: randomUUID(), projectId: project.id, name: 'New conversation', model: '', busy: false, status: 'starting',
     messages: [], live: '', dialogs: [], queued: [] };
   const pending = new Map(), dialogTimers = new Map();
   let stopping = false, failed = null, firstPrompt = '';
@@ -62,6 +62,8 @@ function worker(child, project, path, isOpen, onExit) {
   }
   async function refresh() {
     const info = await request('get_state');
+    const m = info.model;
+    state.model = m ? promptLabel(`${m.name || m.id}${m.reasoning ? ` · Thinking: ${info.thinkingLevel}` : ''}`) : '';
     if (info.sessionFile) {
       const next = sessionPath(project.cwd, info.sessionFile);
       if (path !== next) {
@@ -176,8 +178,8 @@ function worker(child, project, path, isOpen, onExit) {
   return { state, command, stop, refresh, get path() { return path; }, get stopping() { return stopping; } };
 }
 
-export function createSessions({ projects, cliPath, listSessions, spawn = spawnProcess }) {
-  const workers = new Map(), archives = new Map();
+export function createSessions({ projects, cliPath, listSessions, listModels, spawn = spawnProcess }) {
+  const workers = new Map(), archives = new Map(), catalogs = new Map();
   const isOpen = path => [...workers.values()].some(w => w.path === path);
   function project(id) {
     const found = projects.find(p => p.id === id);
@@ -189,7 +191,8 @@ export function createSessions({ projects, cliPath, listSessions, spawn = spawnP
     snapshots: () => [...workers.values()].filter(w => !w.stopping).map(w => w.state),
     async listArchives(projectId) {
       const cwd = project(projectId).cwd;
-      const entries = await listSessions(cwd, AbortSignal.timeout(30000));
+      const listed = await listSessions(cwd, AbortSignal.timeout(30000));
+      const entries = Array.isArray(listed) ? listed : [];
       const previous = archives.get(projectId) ?? new Map();
       const paths = new Map();
       archives.set(projectId, paths);
@@ -199,15 +202,25 @@ export function createSessions({ projects, cliPath, listSessions, spawn = spawnP
         return { archiveId, name: e.name || '', firstMessage: e.firstMessage || '', modified: e.modified };
       });
     },
-    async start({ projectId, archiveId }) {
+    // The last listing per project is the only set a new conversation may choose from.
+    async listModels(projectId) {
+      const list = await listModels(project(projectId).cwd, AbortSignal.timeout(30000));
+      catalogs.set(projectId, Array.isArray(list?.models) ? list.models : []);
+      return list;
+    },
+    async start({ projectId, archiveId, provider, model, thinking }) {
       const target = project(projectId);
+      const chosen = catalogs.get(projectId)?.find(m => m.provider === provider && m.id === model);
+      const levelOk = chosen && (chosen.levels.length ? chosen.levels.includes(thinking) : thinking === undefined);
+      if ((provider ?? model ?? thinking) !== undefined && !levelOk) throw new OperationError('Unknown model or thinking level', 400);
       if (workers.size >= MAX_PROCESSES) throw new OperationError('Session limit reached');
       const file = archives.get(projectId)?.get(archiveId);
       if (archiveId && !file) throw new OperationError('Unknown previous conversation');
       const path = file && sessionPath(target.cwd, file);
       if (path && isOpen(path)) throw new OperationError('Session already running');
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PI_SESSION_')));
-      const args = [cliPath, '--mode', 'rpc', ...(path ? ['--session', path] : [])];
+      const args = [cliPath, '--mode', 'rpc', ...(path ? ['--session', path] : []),
+        ...(chosen ? ['--provider', chosen.provider, '--model', chosen.id, ...(thinking ? ['--thinking', thinking] : [])] : [])];
       const child = spawn(process.execPath, args, { cwd: target.cwd, env, stdio: 'pipe' });
       const w = worker(child, target, path, isOpen, id => workers.delete(id));
       workers.set(w.state.id, w);

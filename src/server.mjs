@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { validCommand } from './commands.mjs';
 import { localOrigin, validateConfig, verifyCredentials } from './config.mjs';
-import { OperationError, hasOnly, isUuid } from './util.mjs';
+import { OperationError, hasOnly, isText, isUuid } from './util.mjs';
 
 const COOKIE = 'pi_remote_web';
 const ASSETS = new Map([
@@ -71,13 +71,17 @@ export function createServer(config, { sessions }) {
       }
       if (route === 'GET /api/state') return reply({ projects: sessions.listProjects(), sessions: sessions.snapshots() });
       const url = new URL(req.url, origin);
-      if (req.method === 'GET' && url.pathname === '/api/archives') {
+      if (req.method === 'GET' && ['/api/archives', '/api/models'].includes(url.pathname)) {
         if ([...url.searchParams.keys()].join() !== 'projectId') throw invalid();
-        return reply({ archives: await sessions.listArchives(url.searchParams.get('projectId')) });
+        const projectId = url.searchParams.get('projectId');
+        return reply(url.pathname === '/api/models' ? await sessions.listModels(projectId) : { archives: await sessions.listArchives(projectId) });
       }
       if (route === 'POST /api/sessions') {
+        // Start: {projectId, provider?, model?, thinking?}. Resume: {projectId, archiveId} keeps its own model.
         const input = await body(req);
-        if (!hasOnly(input, ['projectId', 'archiveId']) || typeof input.projectId !== 'string' ||
+        const choice = ['provider', 'model', 'thinking'];
+        if (!hasOnly(input, ['projectId', 'archiveId', ...choice]) || typeof input.projectId !== 'string' ||
+            choice.some(key => input[key] !== undefined && (!isText(input[key], 200) || input.archiveId !== undefined)) ||
             (input.archiveId !== undefined && !isUuid(input.archiveId))) throw invalid();
         return reply(await sessions.start(input));
       }

@@ -6,7 +6,7 @@ Use [Pi](https://pi.dev) from your phone. A small web app runs on your computer,
 
 ## Features
 
-- Start or resume Pi conversations in your project folders.
+- Start or resume Pi conversations in your project folders. Pick the model and thinking level before you start; a resumed conversation keeps its own.
 - Send prompts, steer or queue follow-ups, stop work, close conversations.
 - Answer Pi's dialogs (select, confirm, input, editor).
 - Username and password sign-in. Dark, mobile-first UI. No build step, no dependencies.
@@ -60,7 +60,7 @@ Keep the computer awake.
 - Don't resume a conversation that is still open in a terminal. The app asks you to confirm.
 - Pi's custom extension UI (`ctx.ui.custom()`) does not work in conversations started from the browser.
 
-Not supported: sharing a session open in a terminal, renaming, push notifications, background use on Android, images, Markdown, model switching.
+Not supported: sharing a session open in a terminal, renaming, push notifications, background use on Android, images, Markdown, changing the model during a conversation.
 
 ## Development
 
