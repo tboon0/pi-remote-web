@@ -1,6 +1,6 @@
 {
   "name": "pi-remote-web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Use your Pi coding sessions from a phone browser over a private network",
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/tboon0/pi-remote-web.git"
   },
-  "keywords": ["pi", "remote", "mobile", "tailscale"],
+  "keywords": ["pi", "pi-package", "remote", "mobile", "tailscale"],
   "engines": {
     "node": ">=22.19"
   },
