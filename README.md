@@ -13,7 +13,7 @@ Use [Pi](https://pi.dev) from your phone. A small web app runs on your computer,
 
 ## Quick start
 
-Requires Node 22.19+ and Pi.
+Requires Node 22.19+ and Pi. Tested with Pi 1.8.0 on macOS, from an Android phone. Not tested: iPhone, Linux and Windows.
 
 ```sh
 git clone https://github.com/tboon0/pi-remote-web.git
@@ -57,6 +57,7 @@ Keep the computer awake.
 - **"Sent" means written to Pi**, not finished. After a timeout or a network drop, the page says the outcome is unknown. Check the chat before you send again. Nothing retries automatically.
 - **No saved transcripts.** The app keeps the last 100 messages of each conversation in memory. Pi still saves its own history. Tool calls and output are shown and can contain secrets.
 - **Other local web servers see the local sign-in cookie**, because browsers send `127.0.0.1` cookies to every port. Use the Tailscale address, or sign out of the local one.
+- **Sign-in allows 10 attempts a minute for all devices together.** A device on your tailnet that guesses passwords can block your sign-in for a minute.
 - Don't resume a conversation that is still open in a terminal. The app asks you to confirm.
 - Pi's custom extension UI (`ctx.ui.custom()`) does not work in conversations started from the browser.
 
@@ -69,7 +70,7 @@ npm test        # loopback server and a fake Pi, no model calls
 npm run check   # syntax check
 ```
 
-See [DESIGN.md](DESIGN.md) for the threat model, protocol and review boundary.
+See [DESIGN.md](DESIGN.md) for the threat model, protocol and review boundary. To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## License
 

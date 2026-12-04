@@ -16,7 +16,7 @@
   "bin": {
     "pi-remote-web": "bin/pi-remote-web.mjs"
   },
-  "files": ["bin", "src", "public", "README.md", "DESIGN.md", "CHANGELOG.md", "LICENSE"],
+  "files": ["bin", "src", "public", "README.md", "DESIGN.md", "CHANGELOG.md", "SECURITY.md", "LICENSE"],
   "scripts": {
     "start": "node bin/pi-remote-web.mjs",
     "test": "node --test test/*.test.mjs",
