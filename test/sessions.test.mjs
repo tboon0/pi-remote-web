@@ -75,3 +75,21 @@ test('dialog answers are written once and only while the dialog exists', async t
     await assert.rejects(answer(fields), /already answered or closed/);
   }
 });
+
+test('a failed reply shows only when Pi will not retry it', async t => {
+  const f = await fakePi(t);
+  const messages = () => f.sessions.snapshots()[0].messages.map(m => m.text);
+  const reply = (stopReason, text = '') => f.emit({ type: 'message_end', message: { role: 'assistant', stopReason, content: text ? [{ type: 'text', text }] : [] } });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  reply('error'); f.emit({ type: 'agent_end', willRetry: true });
+  f.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 0, errorMessage: '502' });
+  await tick();
+  assert.deepEqual(messages(), []);
+  reply('stop', 'Done'); f.emit({ type: 'agent_end', willRetry: false });
+  f.emit({ type: 'auto_retry_end', success: true, attempt: 1 });
+  await tick();
+  assert.deepEqual(messages(), ['Done']);
+  reply('error'); f.emit({ type: 'agent_end', willRetry: false });
+  await tick();
+  assert.deepEqual(messages(), ['Done', '[Pi reported an error]']);
+});

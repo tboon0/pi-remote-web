@@ -95,6 +95,7 @@ Error messages reach the browser only when the code made them safe (`OperationEr
 - Each RPC request has a random ID and, except for prompts, a 15-second timeout.
 - When Pi starts, and after each prompt reply and each `agent_settled`, the service reads the name and the last 100 messages with `get_state` and `get_messages`. The chat shows whatever conversation Pi holds now, including after an extension command switches session.
 - A prompt succeeds when it is written to Pi. Pi replies to an extension command only when it finishes, so the browser does not wait for the reply. If Pi rejects the prompt later, the session `status` says so.
+- A failed reply from `message_end` is held until `agent_end` and shown only if its `willRetry` is false. Pi drops a retried reply from its history.
 - `live` holds the text Pi is streaming. `queued` lists steering and follow-up messages Pi has not delivered yet, from `queue_update`.
 - Select, confirm, input and editor dialogs are shown in the browser. Pi's other extension UI requests (notices, status, widgets, title) need no answer and are ignored. A dialog stays until it is answered, its own timeout passes or Pi exits. An answer succeeds when it is written to Pi; Pi sends no confirmation. An answer to a dialog that is gone fails with a clear message.
 - Abort sends `clear_queue`, then `abort`, so no queued message starts after it. Stop ends the process: close stdin, then SIGKILL after one second.

@@ -40,7 +40,7 @@ function worker(child, project, path, isOpen, onExit) {
   const state = { id: randomUUID(), projectId: project.id, name: project.name, busy: false, status: 'starting',
     messages: [], live: '', dialogs: [], queued: [] };
   const pending = new Map(), dialogTimers = new Map();
-  let stopping = false;
+  let stopping = false, failed = null;
   const append = entry => { state.messages = [...state.messages, entry].slice(-LIMITS.messages); };
   function write(record) {
     return new Promise((resolve, reject) => {
@@ -101,6 +101,10 @@ function worker(child, project, path, isOpen, onExit) {
         } else pending.get(r.id)?.(r.success ? null : new OperationError('Pi rejected the request'), r.data);
         break;
       case 'agent_start': state.busy = true; break;
+      // A failed reply waits for agent_end: Pi drops it from history when it retries.
+      case 'agent_end':
+        if (failed && !r.willRetry) append(failed);
+        failed = null; break;
       case 'agent_settled': state.busy = false; state.live = ''; update(); break;
       case 'queue_update':
         state.queued = ['steer', 'followUp'].flatMap(mode => (r[mode === 'steer' ? 'steering' : mode] ?? [])
@@ -112,7 +116,8 @@ function worker(child, project, path, isOpen, onExit) {
       case 'message_end': {
         if (!roles.includes(r.message?.role)) break;
         const entry = transcriptEntry(r.message);
-        if (entry) append(entry);
+        if (r.message.role === 'assistant' && r.message.stopReason === 'error') failed = entry;
+        else if (entry) append(entry);
         state.live = ''; break;
       }
       case 'extension_ui_request': {
