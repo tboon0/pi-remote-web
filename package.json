@@ -1,7 +1,6 @@
 {
   "name": "pi-remote-web",
   "version": "0.1.0",
-  "private": true,
   "description": "Use your Pi coding sessions from a phone browser over a private network",
   "type": "module",
   "license": "MIT",

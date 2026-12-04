@@ -16,9 +16,8 @@ Use [Pi](https://pi.dev) from your phone. A small web app runs on your computer,
 Requires Node 22.19+ and Pi. Tested with Pi 1.8.0 on macOS, from an Android phone. Not tested: iPhone, Linux and Windows.
 
 ```sh
-git clone https://github.com/tboon0/pi-remote-web.git
-cd pi-remote-web
-node bin/pi-remote-web.mjs
+npm install -g pi-remote-web
+pi-remote-web
 ```
 
 The first run asks for:
@@ -43,7 +42,7 @@ Settings are saved in `~/.config/pi-remote-web/config.json` (mode 0600). Stop th
 
 1. Install Tailscale on the computer and the phone. Limit access to your own devices.
 2. On the computer, run `tailscale serve --bg 8787`. Use **Serve, not Funnel**: Funnel makes the app public.
-3. Stop the service if it is running (Ctrl+C), then run `node bin/pi-remote-web.mjs --remote-origin https://<machine>.<tailnet>.ts.net`. The address is saved, so later starts need no options.
+3. Stop the service if it is running (Ctrl+C), then run `pi-remote-web --remote-origin https://<machine>.<tailnet>.ts.net`. The address is saved, so later starts need no options.
 4. Open that address on the phone and sign in. You can add it to the home screen.
 
 Keep the computer awake.
@@ -66,6 +65,8 @@ Not supported: sharing a session open in a terminal, renaming, push notification
 ## Development
 
 ```sh
+git clone https://github.com/tboon0/pi-remote-web.git && cd pi-remote-web
+node bin/pi-remote-web.mjs
 npm test        # loopback server and a fake Pi, no model calls
 npm run check   # syntax check
 ```
