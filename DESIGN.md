@@ -67,7 +67,7 @@ Unknown fields are refused, except the retired `agentToken` and `maxProcesses`, 
 
 ## Projects
 
-At startup the root and its direct, non-hidden, non-symlink subfolders become projects, with IDs derived from their paths. The browser sends only these IDs, never paths. Previous conversations get random IDs that map to session files on the server. Restart to see new folders.
+At startup the root is always a project. Scan recursively, skipping hidden folders, symlinks and unreadable subfolders. Stop each branch at the first folder with a `.git` directory or file, including the root itself. List these repositories by root-relative name, with IDs derived from absolute paths. The browser sends only these IDs, never paths. Previous conversations get random IDs that map to session files on the server. Restart to see new folders.
 
 ## Sign-in and requests
 
