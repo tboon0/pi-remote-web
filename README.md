@@ -22,7 +22,7 @@ pi-remote-web
 
 The first run asks for:
 
-1. A project root (default: the current folder). The picker shows the root and nested Git repositories by relative path (for example, `team/api`). Scanning skips hidden folders and symlinks and stops at each repository or worktree. Restart to pick up new repositories.
+1. A project root (default: the current folder). Tap a folder marked `›` to browse one level deeper. Tap a repository to see its Pi conversations. Back goes up one level. The root has its own conversation shortcut. Scanning skips hidden folders and symlinks and stops at each repository or worktree. Restart to pick up new repositories.
 2. A username and a password of at least 12 characters.
 
 Open the printed address, sign in, pick a project and start a conversation. Keep the command running. Ctrl+C stops it and every conversation it started.

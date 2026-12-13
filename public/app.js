@@ -66,13 +66,28 @@ function card(label, detail, click, className = '', detailClass = '') {
 function activity(s) {
   return s.dialogs?.length ? 'Needs your answer' : s.status !== 'ready' ? s.status : s.busy ? 'Working' : 'Idle';
 }
+const folder = [];
 function home() {
-  show('home');
+  const prefix = folder.length ? folder.join('/') + '/' : '';
+  show('home', folder.at(-1));
+  $('back').hidden = !prefix;
+  $('overview').hidden = !!prefix;
+  const [root, ...repos] = state.projects;
+  const entries = new Map();
+  for (const p of repos) {
+    if (!p.name.startsWith(prefix)) continue;
+    const [name, child] = p.name.slice(prefix.length).split('/', 2);
+    if (entries.has(name)) continue;
+    entries.set(name, child ? button(`${name} ›`, () => { folder.push(name); home(); })
+      : button(name, () => project(p)));
+  }
+  $('projects').replaceChildren(...entries.values());
+  if (prefix) return;
+  $('projects').prepend(button(`${root.name} (root)`, () => project(root)));
   $('sessions').replaceChildren(...state.sessions.map(s =>
     card(s.name, `${state.projects.find(p => p.id === s.projectId)?.name ?? ''} · ${activity(s)}`, () => chat(s.id), 'live',
       s.dialogs?.length ? 'attention' : s.busy ? 'busy' : '')));
   if (!state.sessions.length) $('sessions').textContent = 'No live conversations. Choose a project below.';
-  $('projects').replaceChildren(...state.projects.map(p => button(p.name, () => project(p))));
 }
 const key = m => m ? `${m.provider}\n${m.id}` : '';
 // A model name and its thinking level as two spans, so a line breaks between them.
@@ -259,7 +274,10 @@ $('logout').onclick = async () => {
   try { await request('/api/logout', {}); location.reload(); }
   catch (e) { error(e.status ? e.message : 'Could not confirm sign-out'); }
 };
-$('back').onclick = home;
+$('back').onclick = () => {
+  if (view === 'home') folder.pop();
+  home();
+};
 $('start').onclick = () => start();
 $('setup-toggle').onclick = () => { if (catalog?.models) openSetup($('setup-panel').hidden); };
 $('setup-done').onclick = () => { openSetup(false); $('setup-toggle').focus(); };
