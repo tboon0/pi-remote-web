@@ -22,10 +22,14 @@ pi-remote-web
 
 The first run asks for:
 
-1. A project root (default: the current folder). Tap a folder marked `›` to browse one level deeper. Tap a repository to see its Pi conversations. Back goes up one level. The root has its own conversation shortcut. Scanning skips hidden folders and symlinks and stops at each repository or worktree. Restart to pick up new repositories.
+1. A project root (default: the current folder).
 2. A username and a password of at least 12 characters.
 
 Open the printed address, sign in, pick a project and start a conversation. Keep the command running. Ctrl+C stops it and every conversation it started.
+
+Tap a folder marked `›` to browse it. Tap `(this folder)` to start or resume a conversation there, or tap a repository to open its conversations directly. Back goes up one level. Use `(root)` for the project root.
+
+Only folders that lead to Git repositories appear below the root. The scan skips hidden folders and symlinks and stops at each repository or worktree. Restart to pick up new repositories.
 
 | Option | Effect |
 | --- | --- |

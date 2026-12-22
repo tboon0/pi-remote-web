@@ -68,22 +68,27 @@ function activity(s) {
 }
 const folder = [];
 function home() {
-  const prefix = folder.length ? folder.join('/') + '/' : '';
-  show('home', folder.at(-1));
+  const [root, ...projects] = state.projects;
+  const current = folder.at(-1) ?? root;
+  const prefix = folder.length ? `${current.name}/` : '';
+  const title = prefix ? current.name.split('/').at(-1) : root.name;
+  show('home', prefix ? title : undefined);
   $('back').hidden = !prefix;
   $('overview').hidden = !!prefix;
-  const [root, ...repos] = state.projects;
-  const entries = new Map();
-  for (const p of repos) {
+  const shortcut = button(`${title} (${prefix ? 'this folder' : 'root'})`, () => project(current));
+  const children = [], folders = new Set();
+  for (const p of projects) {
     if (!p.name.startsWith(prefix)) continue;
     const [name, child] = p.name.slice(prefix.length).split('/', 2);
-    if (entries.has(name)) continue;
-    entries.set(name, child ? button(`${name} ›`, () => { folder.push(name); home(); })
-      : button(name, () => project(p)));
+    if (child) folders.add(name);
+    else children.push(p);
   }
-  $('projects').replaceChildren(...entries.values());
+  $('projects').replaceChildren(shortcut, ...children.map(p => {
+    const name = p.name.slice(prefix.length);
+    return folders.has(name) ? button(`${name} ›`, () => { folder.push(p); home(); })
+      : button(name, () => project(p));
+  }));
   if (prefix) return;
-  $('projects').prepend(button(`${root.name} (root)`, () => project(root)));
   $('sessions').replaceChildren(...state.sessions.map(s =>
     card(s.name, `${state.projects.find(p => p.id === s.projectId)?.name ?? ''} · ${activity(s)}`, () => chat(s.id), 'live',
       s.dialogs?.length ? 'attention' : s.busy ? 'busy' : '')));

@@ -20,7 +20,7 @@ Starts a private web app on 127.0.0.1 for your Pi sessions. The first run asks f
 project root and a username and password.
 
 Options:
-  --root <dir>            Use this folder and nested Git repositories as projects
+  --root <dir>            Use this folder, nested Git repositories and their parent folders as projects
   --remote-origin <url>   Allow this exact HTTPS address, e.g. https://mac.tailnet.ts.net
   --local-only            Remove the remote address
   --port <n>              Listen on this port (default ${DEFAULT_PORT})

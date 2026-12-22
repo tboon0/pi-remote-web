@@ -67,7 +67,7 @@ Unknown fields are refused, except the retired `agentToken` and `maxProcesses`, 
 
 ## Projects
 
-At startup the root is always a project. Scan recursively, skipping hidden folders, symlinks and unreadable subfolders. Stop each branch at the first folder with a `.git` directory or file, including the root itself. List these repositories by root-relative name, with IDs derived from absolute paths. The browser keeps the current folder in memory and groups repository names one level at a time. Only folders leading to repositories appear. The root has a separate conversation shortcut. Selecting a repository opens its conversations, and Back returns to the containing folder. The browser sends only project IDs, never paths. Previous conversations get random IDs that map to session files on the server. Restart to see new folders.
+At startup the root is always a project. Scan recursively, skipping hidden folders, symlinks and unreadable subfolders. Stop each branch at the first folder with a `.git` directory or file, including the root itself. List each repository and every folder on the way to it as a project, with a root-relative name and an ID derived from its absolute path. The browser keeps the current folder in memory and shows one level at a time. The root and each folder you can browse have a shortcut to start or resume a conversation in that folder. Selecting a repository opens its conversations directly. Back returns to the folder you were browsing. The browser sends only project IDs, never paths. Previous conversations get random IDs that map to session files on the server. Restart to see new folders.
 
 ## Sign-in and requests
 
