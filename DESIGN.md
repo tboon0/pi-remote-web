@@ -73,6 +73,7 @@ At startup the root is always a project. Scan recursively, skipping hidden folde
 
 - Every request needs an exact `Host`. Every POST needs the matching `Origin`. No CORS.
 - CSP allows only same-origin scripts, styles and connections, and forbids framing. Authenticated responses are `no-store`.
+- The sign-in form trims whitespace around the username, never the password. The password starts hidden. Show and Hide switch its visibility. On submit, the form clears and hides the password.
 - Sign-in checks a salted scrypt hash. At most 10 attempts a minute for all clients together, because forwarded client addresses cannot be trusted.
 - The cookie is a random 32-byte value: HttpOnly, SameSite=Strict, Secure on HTTPS, 8 hours, valid only on the origin that issued it. Cookies live in memory, so a restart signs everyone out.
 

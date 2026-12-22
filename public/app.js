@@ -268,10 +268,20 @@ async function poll() {
     } else if (!$('error').textContent) error('Could not update the chat');
   } finally { polling = false; }
 }
+function showPassword(visible) {
+  $('password').type = visible ? 'text' : 'password';
+  const label = visible ? 'Hide' : 'Show';
+  $('toggle-password').textContent = label;
+  $('toggle-password').setAttribute('aria-label', `${label} password`);
+}
+$('toggle-password').onmousedown = event => event.preventDefault();
+$('toggle-password').onclick = () => showPassword($('password').type === 'password');
 $('login').onsubmit = async event => {
   event.preventDefault(); error();
+  $('username').value = $('username').value.trim();
   const credentials = { username: $('username').value, password: $('password').value };
   $('password').value = '';
+  showPassword(false);
   try { await request('/api/login', credentials); await poll(); }
   catch (e) { error(e.status ? e.message : 'Could not sign in'); }
 };

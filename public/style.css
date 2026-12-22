@@ -15,6 +15,10 @@ main, #scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y:
 #scroll, #home, #project { padding-right: .35rem; }
 #chat { height: 100%; display: flex; flex-direction: column; }
 label { display: block; margin: .5rem 0; }
+#login label[for="password"] { margin-bottom: 0; }
+#login .actions { margin-bottom: .5rem; }
+#password { min-width: 0; }
+#toggle-password { min-width: 4.5rem; }
 pre, p, .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
 button, input, select, textarea { font: inherit; border: 1px solid #49586c; border-radius: .6rem; padding: .55rem .7rem; min-height: 44px; }
 input, textarea, select { width: 100%; background: #181f29; color: inherit; }

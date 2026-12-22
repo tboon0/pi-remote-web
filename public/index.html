@@ -23,7 +23,11 @@
     <form id="login" hidden>
       <h2>Sign in</h2>
       <label>Username<input id="username" autocomplete="username" autocapitalize="none" required></label>
-      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <label for="password">Password</label>
+      <div class="actions">
+        <input id="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+        <button id="toggle-password" class="secondary" type="button" aria-controls="password" aria-label="Show password">Show</button>
+      </div>
       <button>Sign in</button>
     </form>
     <section id="home" hidden>

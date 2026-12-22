@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1] - 2026-12-22
+
+- Use Show and Hide to check your password before you sign in. The form hides it again on submit.
+- Sign-in now ignores spaces around the username. Password spaces stay intact.
+
 ## [0.2.0] - 2026-12-22
 
 - Browse nested Git repositories and worktrees one folder at a time.
